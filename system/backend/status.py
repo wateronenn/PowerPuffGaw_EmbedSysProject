@@ -5,6 +5,8 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from typing import Literal
 from uuid import UUID, uuid4
 
+from decision import hold
+
 THAILAND = ZoneInfo("Asia/Bangkok")
 
 
@@ -33,8 +35,9 @@ class Telemetry(BaseModel):
 
 
 def classify(payload: dict, now: datetime, settings: dict) -> dict:
-    """Operating policy. This rule-based policy does not implement the AI rubric."""
-    hour = now.astimezone(THAILAND).hour
+    """Determine when the tracker is eligible to move."""
+    simulated_time = payload.get("simulated_time")
+    hour = int(simulated_time[:2]) if simulated_time else now.astimezone(THAILAND).hour
     if hour < settings["day_start"] or hour >= settings["night_start"]:
         return {"mode": "SLEEP", "reason": "Scheduled nighttime in Thailand."}
 
@@ -65,7 +68,8 @@ def describe(row: dict | None, now: datetime, settings: dict) -> dict:
     if row is None:
         return {
             "online": False, "mode": None, "reason": "Waiting for first sensor upload.",
-            "reading": None, "policy_source": "rules",
+            "reading": None, "policy_source": "rules", "tracking": None,
+            "simulated_time": None,
         }
 
     timestamp = datetime.fromisoformat(row["received_at"].replace("Z", "+00:00"))
@@ -76,15 +80,20 @@ def describe(row: dict | None, now: datetime, settings: dict) -> dict:
     current = payload.get("panel_current_ma")
     power = None if voltage is None or current is None else voltage * current / 1000
     policy = classify(payload, now, settings)
+    tracking = payload.get("tracking")
+    if policy["mode"] != "WORK":
+        tracking = hold(policy["reason"])
 
     return {
         "online": online,
         "mode": policy["mode"] if online else None,
         "reason": policy["reason"] if online else "Telemetry is stale. Current operating mode is unknown.",
         "policy_source": "rules",
+        "tracking": tracking if online else None,
+        "simulated_time": payload.get("simulated_time") if online else None,
         "age_seconds": round(age, 1),
         "reading": {
-            **payload,
+            **{key: value for key, value in payload.items() if key not in {"tracking", "simulated_time"}},
             "received_at": row["received_at"],
             "panel_power_w": power,
         },

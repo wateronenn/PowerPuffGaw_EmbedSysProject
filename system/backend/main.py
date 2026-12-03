@@ -8,9 +8,10 @@ from pathlib import Path
 
 import httpx
 from dotenv import load_dotenv
-from fastapi import FastAPI, Header, HTTPException, Query, Request
+from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 
+from decision import DEFAULT_MODEL, decide, log_decision
 from status import THAILAND, Telemetry, classify, describe
 
 load_dotenv(Path(__file__).with_name(".env"))
@@ -59,14 +60,26 @@ class SupabaseStore:
         response.raise_for_status()
         return response.json() if response.content else None
 
-    async def append(self, reading):
-        payload = reading.model_dump(mode="json")
-        await self.call(
+    async def append(self, payload):
+        rows = await self.call(
             "POST", "solar_readings",
             params={"on_conflict": "id"},
-            headers={"Prefer": "resolution=ignore-duplicates,return=minimal"},
-            json={"id": payload["event_id"], "device_id": reading.device_id, "payload": payload},
+            headers={"Prefer": "resolution=ignore-duplicates,return=representation"},
+            json={"id": payload["event_id"], "device_id": payload["device_id"], "payload": payload},
         )
+        return rows[0] if rows else None
+
+    async def get_event(self, device_id, event_id):
+        rows = await self.call(
+            "GET", "solar_readings",
+            params={
+                "id": f"eq.{event_id}",
+                "device_id": f"eq.{device_id}",
+                "select": "received_at,payload",
+                "limit": "1",
+            },
+        )
+        return rows[0] if rows else None
 
     async def latest(self, device_id):
         rows = await self.history(device_id, 1)
@@ -102,6 +115,51 @@ class SupabaseStore:
             },
         )
 
+    async def dashboard_series(self, device_id, day):
+        return await self.call(
+            "POST", "rpc/solar_dashboard_series",
+            json={"p_device_id": device_id, "p_day": day.isoformat()},
+        )
+
+    async def emergency_stop(self, device_id):
+        rows = await self.call(
+            "GET", "solar_emergency_stops",
+            params={"device_id": f"eq.{device_id}", "select": "stopped_at", "limit": "1"},
+        )
+        return rows[0]["stopped_at"] if rows else None
+
+    async def latch_stop(self, device_id):
+        await self.call(
+            "POST", "solar_emergency_stops",
+            params={"on_conflict": "device_id"},
+            headers={"Prefer": "resolution=ignore-duplicates,return=minimal"},
+            json={"device_id": device_id},
+        )
+
+
+async def stopped_at(state):
+    if not state.stopped_at:
+        stamp = await state.store.emergency_stop(state.tracker_id)
+        if stamp:
+            state.stopped_at = stamp
+            for task in state.inference_tasks:
+                task.cancel()
+            reporter_task = state.reporter_task
+            if reporter_task and reporter_task is not asyncio.current_task():
+                reporter_task.cancel()
+    return state.stopped_at
+
+
+def require_device(state, key):
+    if not secrets.compare_digest(key.encode(), state.device_key.encode()):
+        raise HTTPException(401, "Invalid X-Device-Key")
+
+
+async def require_running(state):
+    stamp = await stopped_at(state)
+    if stamp:
+        raise HTTPException(423, {"stopped": True, "stopped_at": stamp})
+
 
 async def report_if_due(state):
     previous = await state.store.report_state(state.tracker_id)
@@ -117,20 +175,22 @@ async def report_if_due(state):
     connection = "Online" if status["online"] else "Offline / awaiting data"
     reading = status["reading"]
     content = (
-        f"Solar Tracker — {state.tracker_id}\n"
+        f"☀️ Solar Tracker — {state.tracker_id} 📣\n"
         f"Status: {mode}\nConnection: {connection}\n"
         f"Reason: {status['reason']}\n"
         f"Time: {now.astimezone(THAILAND):%Y-%m-%d %H:%M:%S} ICT"
     )
     if reading:
         content += (
-            f"\nLast sensor upload: {reading['received_at']}"
-            f"\nTemperature: {reading.get('temperature_c')} °C"
-            f" | Humidity: {reading.get('humidity_pct')}%"
-            f"\nLight: {reading.get('ambient_light_lux')} lx"
-            f" | Rain detected: {reading.get('rain_detected')}"
+            f"\nLast sensor upload ⚡: {reading['received_at']}"
+            f"\nTemperature 🌡️ : {reading.get('temperature_c')} °C"
+            f" | Humidity 💧 : {reading.get('humidity_pct')}%"
+            f"\nLight ☀️ : {reading.get('ambient_light_lux')} lx"
+            f" | Rain detected 🌧️ : {reading.get('rain_detected')}"
         )
 
+    if await stopped_at(state):
+        return
     response = await state.http.post(
         f"https://discord.com/api/v10/channels/{state.discord_channel}/messages",
         headers={
@@ -156,6 +216,8 @@ async def save_pending_report(state):
 async def reporter(state):
     while True:
         try:
+            if await stopped_at(state):
+                return
             if state.pending_report:
                 await save_pending_report(state)
             else:
@@ -175,8 +237,15 @@ async def lifespan(app):
 
     state = app.state
     state.settings = load_settings()
+    state.allow_simulated_time = os.getenv("ALLOW_SIMULATED_TIME", "").lower() == "true"
     state.device_key = device_key
+    state.operator_key = os.getenv("EMERGENCY_STOP_KEY", "").strip()
+    state.stopped_at = None
+    state.inference_tasks = set()
+    state.reporter_task = None
     state.tracker_id = os.getenv("TRACKER_ID", "tracker-01")
+    state.openai_api_key = os.getenv("OPENAI_API_KEY", "").strip()
+    state.openai_model = os.getenv("OPENAI_MODEL", "").strip() or DEFAULT_MODEL
     state.discord_token = os.getenv("DISCORD_BOT_TOKEN", "")
     state.discord_channel = os.getenv("DISCORD_CHANNEL_ID", "")
     state.report_interval = int(os.getenv("REPORT_INTERVAL_SECONDS", "10800"))
@@ -192,43 +261,85 @@ async def lifespan(app):
         # Check the schema/credentials before accepting uploads.
         await state.store.latest(state.tracker_id)
         await state.store.report_state(state.tracker_id)
-        task = None
         if state.discord_token:
-            task = asyncio.create_task(reporter(state))
+            state.reporter_task = asyncio.create_task(reporter(state))
         try:
             yield
         finally:
-            if task:
-                task.cancel()
+            if state.reporter_task:
+                state.reporter_task.cancel()
                 with suppress(asyncio.CancelledError):
-                    await task
+                    await state.reporter_task
 
 
 app = FastAPI(title="Solar Tracker Supabase API", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[os.getenv("DASHBOARD_ORIGIN", "http://localhost:3000")],
-    allow_methods=["GET"],
-    allow_headers=["Content-Type"],
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type", "X-Operator-Key"],
 )
 
 
 @app.post("/solarMoving", status_code=201)
-async def ingest(request: Request, reading: Telemetry, x_device_key: str = Header(default="")):
+async def ingest(
+    request: Request,
+    reading: Telemetry,
+    x_device_key: str = Header(default=""),
+    x_simulated_time: str | None = Header(default=None, pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$"),
+):
     state = request.app.state
-    if not secrets.compare_digest(x_device_key, state.device_key):
-        raise HTTPException(401, "Invalid X-Device-Key")
+    require_device(state, x_device_key)
     if reading.device_id != state.tracker_id:
         raise HTTPException(400, "Unknown device_id")
+
+    payload = reading.model_dump(mode="json")
+    if x_simulated_time is not None:
+        if not state.allow_simulated_time:
+            raise HTTPException(403, "Set ALLOW_SIMULATED_TIME=true on the test backend.")
+        payload["simulated_time"] = x_simulated_time
+    event_id = payload["event_id"]
+    inserted = None
     try:
-        await state.store.append(reading)
+        await require_running(state)
+        row = await state.store.get_event(reading.device_id, event_id)
+        if row is None:
+            if state.stopped_at:
+                await require_running(state)
+            policy = classify(payload, utc_now(), state.settings)
+            task = asyncio.create_task(decide(
+                state.http, payload, policy,
+                api_key=state.openai_api_key, model=state.openai_model,
+            ))
+            state.inference_tasks.add(task)
+            try:
+                payload["tracking"] = await task
+            except asyncio.CancelledError:
+                await require_running(state)
+                raise
+            finally:
+                state.inference_tasks.discard(task)
+            await require_running(state)
+            inserted = await state.store.append(payload)
+            # A concurrent retry may have inserted the same event first.
+            row = inserted or await state.store.get_event(reading.device_id, event_id)
+            if row is None:
+                raise HTTPException(409, "Event ID is already in use.")
+        await require_running(state)
     except httpx.HTTPError:
         raise HTTPException(503, "Cloud storage unavailable. Retry with the same event_id.")
+
+    if inserted:
+        log_decision(logger, event_id, row["payload"]["tracking"])
+    status = describe(row, utc_now(), state.settings)
     return {
         "stored": True,
-        "event_id": str(reading.event_id),
-        "policy_source": "rules",
-        **classify(reading.model_dump(mode="json"), utc_now(), state.settings),
+        "event_id": event_id,
+        "mode": status["mode"],
+        "reason": status["reason"],
+        "policy_source": status["policy_source"],
+        "tracking": status["tracking"],
+        "simulated_time": status["simulated_time"],
     }
 
 
@@ -237,9 +348,52 @@ async def latest(request: Request):
     state = request.app.state
     try:
         row = await state.store.latest(state.tracker_id)
+        stamp = await stopped_at(state)
     except httpx.HTTPError:
         raise HTTPException(503, "Cloud storage unavailable")
-    return describe(row, utc_now(), state.settings)
+    status = describe(row, utc_now(), state.settings)
+    if stamp:
+        status.update(mode="STOPPED", reason="Emergency stop is latched.", tracking=None)
+    return {**status, "emergency_stop": {"stopped": bool(stamp), "stopped_at": stamp}}
+
+
+@app.post("/solarMoving/emergency-stop")
+async def emergency_stop(request: Request, x_operator_key: str = Header(default="")):
+    state = request.app.state
+    if not state.operator_key:
+        raise HTTPException(503, "Emergency stop key is not configured on the backend.")
+    if not secrets.compare_digest(x_operator_key.encode(), state.operator_key.encode()):
+        raise HTTPException(401, "Invalid emergency stop key.")
+    try:
+        await state.store.latch_stop(state.tracker_id)
+        stamp = await stopped_at(state)
+    except httpx.HTTPError:
+        raise HTTPException(503, "Could not confirm the emergency stop.")
+    if not stamp:
+        raise HTTPException(503, "Could not confirm the emergency stop.")
+    logger.warning("🛑 Emergency stop latched for %s", state.tracker_id)
+    return {"stopped": True, "stopped_at": stamp}
+
+
+@app.get("/solarMoving/control")
+async def control(request: Request, response: Response, x_device_key: str = Header(default="")):
+    state = request.app.state
+    require_device(state, x_device_key)
+    try:
+        stamp = await stopped_at(state)
+    except httpx.HTTPError:
+        raise HTTPException(503, "Could not verify tracker control state.")
+    response.headers["Cache-Control"] = "no-store"
+    return {"stopped": bool(stamp), "stopped_at": stamp}
+
+
+@app.get("/solarMoving/dashboard-series")
+async def dashboard_series(request: Request):
+    state = request.app.state
+    try:
+        return await state.store.dashboard_series(state.tracker_id, utc_now().astimezone(THAILAND).date())
+    except httpx.HTTPError:
+        raise HTTPException(503, "Dashboard series unavailable.")
 
 
 @app.get("/solarMoving/history")
