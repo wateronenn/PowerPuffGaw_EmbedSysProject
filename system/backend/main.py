@@ -1,140 +1,409 @@
 import asyncio
-import json
 import logging
 import os
-import sqlite3
-from contextlib import asynccontextmanager, closing, suppress
+import secrets
+from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.request import Request, urlopen
 
+import httpx
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 
-from decision import Telemetry, decide
+from decision import DEFAULT_MODEL, decide, log_decision
+from status import THAILAND, Telemetry, classify, describe
 
-BASE_DIR = Path(__file__).resolve().parent
-load_dotenv(BASE_DIR / ".env")
-
-DB_PATH = Path(os.getenv("DB_PATH", str(BASE_DIR / "telemetry.sqlite3")))
-TRACKER_ID = os.getenv("TRACKER_ID", "tracker-01")
-OFFLINE_AFTER = max(1, int(os.getenv("OFFLINE_AFTER_SECONDS", "20")))
-WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL", "")
+load_dotenv(Path(__file__).with_name(".env"))
 logger = logging.getLogger("uvicorn.error")
 
 
-def initialize_db():
-    with closing(sqlite3.connect(DB_PATH)) as db, db:
-        db.execute("""
-            CREATE TABLE IF NOT EXISTS telemetry (
-                id INTEGER PRIMARY KEY,
-                device_id TEXT NOT NULL,
-                received_at REAL NOT NULL,
-                reading_json TEXT NOT NULL
-            )
-        """)
-        db.execute("CREATE INDEX IF NOT EXISTS telemetry_device_id ON telemetry(device_id, id)")
+def utc_now():
+    return datetime.now(timezone.utc)
 
 
-def recent_readings(device_id, limit):
-    with closing(sqlite3.connect(DB_PATH)) as db:
-        return db.execute(
-            """
-            SELECT received_at, reading_json
-            FROM telemetry WHERE device_id = ? ORDER BY id DESC LIMIT ?
-            """,
-            (device_id, limit),
-        ).fetchall()
+def load_settings():
+    values = {
+        "day_start": int(os.getenv("DAY_START_HOUR", "6")),
+        "night_start": int(os.getenv("NIGHT_START_HOUR", "18")),
+        "humidity": float(os.getenv("REST_HUMIDITY_PCT", "90")),
+        "min_lux": float(os.getenv("WORK_MIN_LUX", "1000")),
+        "max_ldr": float(os.getenv("WORK_MAX_LDR", "1800")),
+        "stale_after": float(os.getenv("STALE_AFTER_SECONDS", "30")),
+    }
+    if not 0 <= values["day_start"] < values["night_start"] <= 24:
+        raise RuntimeError("Use 0 <= DAY_START_HOUR < NIGHT_START_HOUR <= 24")
+    if not 0 <= values["humidity"] <= 100:
+        raise RuntimeError("REST_HUMIDITY_PCT must be between 0 and 100")
+    if values["stale_after"] <= 0 or values["min_lux"] < 0 or not 0 <= values["max_ldr"] <= 4095:
+        raise RuntimeError("Invalid light or staleness settings")
+    return values
 
 
-def send_discord(message):
-    if not WEBHOOK_URL:
-        logger.info("Alert (webhook disabled): %s", message)
-        return
+class SupabaseStore:
+    def __init__(self, client, project_url, key):
+        self.client = client
+        self.url = project_url.rstrip("/") + "/rest/v1"
+        self.headers = {"apikey": key}
+        # New secret keys use only apikey. Legacy service_role JWTs also use Bearer.
+        if key.startswith("eyJ"):
+            self.headers["Authorization"] = f"Bearer {key}"
 
-    request = Request(
-        WEBHOOK_URL,
-        data=json.dumps({"content": message, "allowed_mentions": {"parse": []}}).encode(),
-        headers={"Content-Type": "application/json", "User-Agent": "SolarTracker/1.0"},
-        method="POST",
+    async def call(self, method, table, **kwargs):
+        headers = {**self.headers, **kwargs.pop("headers", {})}
+        response = await self.client.request(
+            method, f"{self.url}/{table}", headers=headers, **kwargs
+        )
+        
+        if response.is_error:
+            print("Supabase error:", response.status_code, response.text)
+        response.raise_for_status()
+        return response.json() if response.content else None
+
+    async def append(self, payload):
+        rows = await self.call(
+            "POST", "solar_readings",
+            params={"on_conflict": "id"},
+            headers={"Prefer": "resolution=ignore-duplicates,return=representation"},
+            json={"id": payload["event_id"], "device_id": payload["device_id"], "payload": payload},
+        )
+        return rows[0] if rows else None
+
+    async def get_event(self, device_id, event_id):
+        rows = await self.call(
+            "GET", "solar_readings",
+            params={
+                "id": f"eq.{event_id}",
+                "device_id": f"eq.{device_id}",
+                "select": "received_at,payload",
+                "limit": "1",
+            },
+        )
+        return rows[0] if rows else None
+
+    async def latest(self, device_id):
+        rows = await self.history(device_id, 1)
+        return rows[0] if rows else None
+
+    async def history(self, device_id, limit):
+        return await self.call(
+            "GET", "solar_readings",
+            params={
+                "select": "id,device_id,received_at,payload",
+                "device_id": f"eq.{device_id}",
+                "order": "received_at.desc,id.desc",
+                "limit": str(limit),
+            },
+        )
+
+    async def report_state(self, device_id):
+        rows = await self.call(
+            "GET", "solar_reports",
+            params={"device_id": f"eq.{device_id}", "select": "*", "limit": "1"},
+        )
+        return rows[0] if rows else None
+
+    async def record_report(self, device_id, timestamp, message_id):
+        await self.call(
+            "POST", "solar_reports",
+            params={"on_conflict": "device_id"},
+            headers={"Prefer": "resolution=merge-duplicates,return=minimal"},
+            json={
+                "device_id": device_id,
+                "last_sent_at": timestamp.isoformat(),
+                "discord_message_id": message_id,
+            },
+        )
+
+    async def dashboard_series(self, device_id, day):
+        return await self.call(
+            "POST", "rpc/solar_dashboard_series",
+            json={"p_device_id": device_id, "p_day": day.isoformat()},
+        )
+
+    async def emergency_stop(self, device_id):
+        rows = await self.call(
+            "GET", "solar_emergency_stops",
+            params={"device_id": f"eq.{device_id}", "select": "stopped_at", "limit": "1"},
+        )
+        return rows[0]["stopped_at"] if rows else None
+
+    async def latch_stop(self, device_id):
+        await self.call(
+            "POST", "solar_emergency_stops",
+            params={"on_conflict": "device_id"},
+            headers={"Prefer": "resolution=ignore-duplicates,return=minimal"},
+            json={"device_id": device_id},
+        )
+
+
+async def stopped_at(state):
+    if not state.stopped_at:
+        stamp = await state.store.emergency_stop(state.tracker_id)
+        if stamp:
+            state.stopped_at = stamp
+            for task in state.inference_tasks:
+                task.cancel()
+            reporter_task = state.reporter_task
+            if reporter_task and reporter_task is not asyncio.current_task():
+                reporter_task.cancel()
+    return state.stopped_at
+
+
+def require_device(state, key):
+    if not secrets.compare_digest(key.encode(), state.device_key.encode()):
+        raise HTTPException(401, "Invalid X-Device-Key")
+
+
+async def require_running(state):
+    stamp = await stopped_at(state)
+    if stamp:
+        raise HTTPException(423, {"stopped": True, "stopped_at": stamp})
+
+
+async def report_if_due(state):
+    previous = await state.store.report_state(state.tracker_id)
+    now = utc_now()
+    if previous:
+        last_sent = datetime.fromisoformat(previous["last_sent_at"].replace("Z", "+00:00"))
+        if (now - last_sent).total_seconds() < state.report_interval:
+            return
+
+    row = await state.store.latest(state.tracker_id)
+    status = describe(row, now, state.settings)
+    mode = status["mode"] or "UNKNOWN"
+    connection = "Online" if status["online"] else "Offline / awaiting data"
+    reading = status["reading"]
+    content = (
+        f"☀️ Solar Tracker — {state.tracker_id} 📣\n"
+        f"Status: {mode}\nConnection: {connection}\n"
+        f"Reason: {status['reason']}\n"
+        f"Time: {now.astimezone(THAILAND):%Y-%m-%d %H:%M:%S} ICT"
     )
-    with urlopen(request, timeout=5):
-        pass
+    if reading:
+        content += (
+            f"\nLast sensor upload ⚡: {reading['received_at']}"
+            f"\nTemperature 🌡️ : {reading.get('temperature_c')} °C"
+            f" | Humidity 💧 : {reading.get('humidity_pct')}%"
+            f"\nLight ☀️ : {reading.get('ambient_light_lux')} lx"
+            f" | Rain detected 🌧️ : {reading.get('rain_detected')}"
+        )
+
+    if await stopped_at(state):
+        return
+    response = await state.http.post(
+        f"https://discord.com/api/v10/channels/{state.discord_channel}/messages",
+        headers={
+            "Authorization": f"Bot {state.discord_token}",
+            "User-Agent": "SolarTracker/1.0",
+        },
+        json={"content": content, "allowed_mentions": {"parse": []}},
+    )
+    response.raise_for_status()
+    sent_at = utc_now()
+    # Retain a successful delivery locally even if saving its timestamp temporarily fails.
+    state.pending_report = (sent_at, response.json()["id"])
+    await save_pending_report(state)
 
 
-async def watch_tracker():
-    previous_online = None
+async def save_pending_report(state):
+    if state.pending_report:
+        timestamp, message_id = state.pending_report
+        await state.store.record_report(state.tracker_id, timestamp, message_id)
+        state.pending_report = None
+
+
+async def reporter(state):
     while True:
         try:
-            rows = await asyncio.to_thread(recent_readings, TRACKER_ID, 1)
-            if rows:
-                received_at, _ = rows[0]
-                online = datetime.now(timezone.utc).timestamp() - received_at < OFFLINE_AFTER
-                if online != previous_online:
-                    if not online or previous_online is False:
-                        status = "back online" if online else "offline"
-                        await asyncio.to_thread(send_discord, f"Solar tracker {TRACKER_ID} is {status}.")
-                    previous_online = online
-        except (OSError, sqlite3.Error) as exc:
-            logger.warning("Tracker monitor will retry (%s)", type(exc).__name__)
-        await asyncio.sleep(2)
+            if await stopped_at(state):
+                return
+            if state.pending_report:
+                await save_pending_report(state)
+            else:
+                await report_if_due(state)
+        except (httpx.HTTPError, ValueError, KeyError):
+            logger.warning("Status report failed. Retrying in 60 seconds.")
+        await asyncio.sleep(60)
 
 
 @asynccontextmanager
 async def lifespan(app):
-    initialize_db()
-    monitor = asyncio.create_task(watch_tracker())
-    try:
-        yield
-    finally:
-        monitor.cancel()
-        with suppress(asyncio.CancelledError):
-            await monitor
+    url = os.getenv("SUPABASE_URL", "")
+    key = os.getenv("SUPABASE_SECRET_KEY", "")
+    device_key = os.getenv("DEVICE_API_KEY", "")
+    if not url.startswith("https://") or not key or not device_key:
+        raise RuntimeError("Configure SUPABASE_URL, SUPABASE_SECRET_KEY and DEVICE_API_KEY in backend/.env")
+
+    state = app.state
+    state.settings = load_settings()
+    state.allow_simulated_time = os.getenv("ALLOW_SIMULATED_TIME", "").lower() == "true"
+    state.device_key = device_key
+    state.operator_key = os.getenv("EMERGENCY_STOP_KEY", "").strip()
+    state.stopped_at = None
+    state.inference_tasks = set()
+    state.reporter_task = None
+    state.tracker_id = os.getenv("TRACKER_ID", "tracker-01")
+    state.openai_api_key = os.getenv("OPENAI_API_KEY", "").strip()
+    state.openai_model = os.getenv("OPENAI_MODEL", "").strip() or DEFAULT_MODEL
+    state.discord_token = os.getenv("DISCORD_BOT_TOKEN", "")
+    state.discord_channel = os.getenv("DISCORD_CHANNEL_ID", "")
+    state.report_interval = int(os.getenv("REPORT_INTERVAL_SECONDS", "10800"))
+    if state.report_interval < 1:
+        raise RuntimeError("REPORT_INTERVAL_SECONDS must be positive")
+    if bool(state.discord_token) != bool(state.discord_channel):
+        raise RuntimeError("Set both Discord token and channel, or leave both empty")
+    state.pending_report = None
+
+    async with httpx.AsyncClient(timeout=10) as client:
+        state.http = client
+        state.store = SupabaseStore(client, url, key)
+        # Check the schema/credentials before accepting uploads.
+        await state.store.latest(state.tracker_id)
+        await state.store.report_state(state.tracker_id)
+        if state.discord_token:
+            state.reporter_task = asyncio.create_task(reporter(state))
+        try:
+            yield
+        finally:
+            if state.reporter_task:
+                state.reporter_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await state.reporter_task
 
 
-app = FastAPI(title="Solar Tracker API", lifespan=lifespan)
+app = FastAPI(title="Solar Tracker Supabase API", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[os.getenv("DASHBOARD_ORIGIN", "http://localhost:3000")],
-    allow_methods=["GET"],
-    allow_headers=["Content-Type"],
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type", "X-Operator-Key"],
 )
 
 
-@app.post("/telemetry", status_code=201)
-def ingest(reading: Telemetry):
-    if reading.device_id != TRACKER_ID:
+@app.post("/solarMoving", status_code=201)
+async def ingest(
+    request: Request,
+    reading: Telemetry,
+    x_device_key: str = Header(default=""),
+    x_simulated_time: str | None = Header(default=None, pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$"),
+):
+    state = request.app.state
+    require_device(state, x_device_key)
+    if reading.device_id != state.tracker_id:
         raise HTTPException(400, "Unknown device_id")
 
-    with closing(sqlite3.connect(DB_PATH)) as db, db:
-        now = datetime.now(timezone.utc)
-        decision = decide(reading)
-        record = {
-            **reading.model_dump(),
-            "received_at": now.isoformat(),
-            "panel_power_w": round(reading.panel_voltage_v * reading.panel_current_ma / 1000, 4),
-            "decision": decision,
-            "decision_source": "demo_rule",
-        }
-        db.execute(
-            "INSERT INTO telemetry (device_id, received_at, reading_json) VALUES (?, ?, ?)",
-            (reading.device_id, now.timestamp(), json.dumps(record)),
-        )
+    payload = reading.model_dump(mode="json")
+    if x_simulated_time is not None:
+        if not state.allow_simulated_time:
+            raise HTTPException(403, "Set ALLOW_SIMULATED_TIME=true on the test backend.")
+        payload["simulated_time"] = x_simulated_time
+    event_id = payload["event_id"]
+    inserted = None
+    try:
+        await require_running(state)
+        row = await state.store.get_event(reading.device_id, event_id)
+        if row is None:
+            if state.stopped_at:
+                await require_running(state)
+            policy = classify(payload, utc_now(), state.settings)
+            task = asyncio.create_task(decide(
+                state.http, payload, policy,
+                api_key=state.openai_api_key, model=state.openai_model,
+            ))
+            state.inference_tasks.add(task)
+            try:
+                payload["tracking"] = await task
+            except asyncio.CancelledError:
+                await require_running(state)
+                raise
+            finally:
+                state.inference_tasks.discard(task)
+            await require_running(state)
+            inserted = await state.store.append(payload)
+            # A concurrent retry may have inserted the same event first.
+            row = inserted or await state.store.get_event(reading.device_id, event_id)
+            if row is None:
+                raise HTTPException(409, "Event ID is already in use.")
+        await require_running(state)
+    except httpx.HTTPError:
+        raise HTTPException(503, "Cloud storage unavailable. Retry with the same event_id.")
 
-    return {"sequence": reading.sequence, "decision": decision, "decision_source": "demo_rule"}
+    if inserted:
+        log_decision(logger, event_id, row["payload"]["tracking"])
+    status = describe(row, utc_now(), state.settings)
+    return {
+        "stored": True,
+        "event_id": event_id,
+        "mode": status["mode"],
+        "reason": status["reason"],
+        "policy_source": status["policy_source"],
+        "tracking": status["tracking"],
+        "simulated_time": status["simulated_time"],
+    }
 
 
-@app.get("/telemetry/latest")
-def latest():
-    rows = recent_readings(TRACKER_ID, 1)
-    if not rows:
-        return {"online": False, "reading": None}
-    received_at, reading_json = rows[0]
-    online = datetime.now(timezone.utc).timestamp() - received_at < OFFLINE_AFTER
-    return {"online": online, "reading": json.loads(reading_json)}
+@app.get("/solarMoving/latest")
+async def latest(request: Request):
+    state = request.app.state
+    try:
+        row = await state.store.latest(state.tracker_id)
+        stamp = await stopped_at(state)
+    except httpx.HTTPError:
+        raise HTTPException(503, "Cloud storage unavailable")
+    status = describe(row, utc_now(), state.settings)
+    if stamp:
+        status.update(mode="STOPPED", reason="Emergency stop is latched.", tracking=None)
+    return {**status, "emergency_stop": {"stopped": bool(stamp), "stopped_at": stamp}}
 
 
-@app.get("/telemetry/history")
-def history(limit: int = Query(default=30, ge=1, le=200)):
-    return [json.loads(reading_json) for _, reading_json in reversed(recent_readings(TRACKER_ID, limit))]
+@app.post("/solarMoving/emergency-stop")
+async def emergency_stop(request: Request, x_operator_key: str = Header(default="")):
+    state = request.app.state
+    if not state.operator_key:
+        raise HTTPException(503, "Emergency stop key is not configured on the backend.")
+    if not secrets.compare_digest(x_operator_key.encode(), state.operator_key.encode()):
+        raise HTTPException(401, "Invalid emergency stop key.")
+    try:
+        await state.store.latch_stop(state.tracker_id)
+        stamp = await stopped_at(state)
+    except httpx.HTTPError:
+        raise HTTPException(503, "Could not confirm the emergency stop.")
+    if not stamp:
+        raise HTTPException(503, "Could not confirm the emergency stop.")
+    logger.warning("🛑 Emergency stop latched for %s", state.tracker_id)
+    return {"stopped": True, "stopped_at": stamp}
+
+
+@app.get("/solarMoving/control")
+async def control(request: Request, response: Response, x_device_key: str = Header(default="")):
+    state = request.app.state
+    require_device(state, x_device_key)
+    try:
+        stamp = await stopped_at(state)
+    except httpx.HTTPError:
+        raise HTTPException(503, "Could not verify tracker control state.")
+    response.headers["Cache-Control"] = "no-store"
+    return {"stopped": bool(stamp), "stopped_at": stamp}
+
+
+@app.get("/solarMoving/dashboard-series")
+async def dashboard_series(request: Request):
+    state = request.app.state
+    try:
+        return await state.store.dashboard_series(state.tracker_id, utc_now().astimezone(THAILAND).date())
+    except httpx.HTTPError:
+        raise HTTPException(503, "Dashboard series unavailable.")
+
+
+@app.get("/solarMoving/history")
+async def history(request: Request, limit: int = Query(default=30, ge=1, le=200)):
+    state = request.app.state
+    try:
+        rows = await state.store.history(state.tracker_id, limit)
+    except httpx.HTTPError:
+        raise HTTPException(503, "Cloud storage unavailable")
+    return [
+        {"id": row["id"], "received_at": row["received_at"], **row["payload"]}
+        for row in reversed(rows)
+    ]
