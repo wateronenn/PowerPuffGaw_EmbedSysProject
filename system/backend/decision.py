@@ -6,8 +6,9 @@ from typing import Literal
 import httpx
 from pydantic import BaseModel, ConfigDict, field_validator
 
-DEFAULT_MODEL = "gpt-6-luna"
-MODEL_TIMEOUT_SECONDS = 4
+DEFAULT_MODEL = "gemini-3.5-flash-lite"
+MODEL_TIMEOUT_SECONDS = 10
+logger = logging.getLogger("uvicorn.error")
 
 SENSOR_FIELDS = (
     "ldr_raw", "ambient_light_lux", "rain_detected", "humidity_pct",
@@ -62,30 +63,24 @@ async def decide(
     if policy["mode"] != "WORK":
         return hold(policy["reason"])
     if not api_key:
-        return hold("OpenAI API key is not configured.", "fallback")
+        return hold("Gemini API key is not configured.", "fallback")
 
     sensors = {field: payload.get(field) for field in SENSOR_FIELDS}
     body = {
-        "model": model,
-        "instructions": INSTRUCTIONS,
-        "input": json.dumps(sensors),
-        "store": False,
-        "max_output_tokens": 256,
-        "text": {"format": {
-            "type": "json_schema",
-            "name": "tracking_decision",
-            "strict": True,
-            "schema": ModelDecision.model_json_schema(),
-        }},
+        "systemInstruction": {"parts": [{"text": INSTRUCTIONS}]},
+        "contents": [{"parts": [{"text": json.dumps(sensors)}]}],
+        "generationConfig": {
+            "maxOutputTokens": 1024,
+            "responseMimeType": "application/json",
+            "responseJsonSchema": ModelDecision.model_json_schema(),
+        },
     }
-    if model == DEFAULT_MODEL:
-        body["reasoning"] = {"effort": "none"}
 
     try:
         response = await asyncio.wait_for(
             client.post(
-                "https://api.openai.com/v1/responses",
-                headers={"Authorization": f"Bearer {api_key}"},
+                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                headers={"x-goog-api-key": api_key},
                 json=body,
             ),
             timeout=MODEL_TIMEOUT_SECONDS,
@@ -99,19 +94,23 @@ async def decide(
         return hold("The tracking model could not be reached.", "fallback")
 
     try:
-        result = response.json()
-        if result["status"] != "completed":
+        candidates = response.json().get("candidates", [])
+        if not candidates:
             return hold("The tracking model did not complete its response.", "fallback")
-        output = next(
-            (
-                part["text"]
-                for item in result["output"] if item["type"] == "message"
-                for part in item["content"] if part["type"] == "output_text"
-            ),
-            "",
+        candidate = candidates[0]
+        output = "".join(
+            part["text"]
+            for part in candidate.get("content", {}).get("parts", [])
+            if "text" in part and not part.get("thought")
         )
+        if output:
+            logger.info(
+                "Gemini response [%s] (%s): %r", payload.get("event_id"), model, output
+            )
+        if candidate.get("finishReason") != "STOP":
+            return hold("The tracking model did not complete its response.", "fallback")
         decision = ModelDecision.model_validate_json(output)
-    except (ValueError, KeyError, TypeError):
+    except (AttributeError, ValueError, KeyError, TypeError, IndexError):
         return hold("The tracking model did not return a valid decision.", "fallback")
 
     return {**decision.model_dump(), "source": "llm"}

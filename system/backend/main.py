@@ -11,11 +11,12 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 
-from decision import DEFAULT_MODEL, decide, log_decision
+from decision import DEFAULT_MODEL, decide, hold, log_decision
 from status import THAILAND, Telemetry, classify, describe
 
 load_dotenv(Path(__file__).with_name(".env"))
 logger = logging.getLogger("uvicorn.error")
+GEMINI_INTERVAL_SECONDS = 15 * 60
 
 
 def utc_now():
@@ -176,6 +177,7 @@ async def report_if_due(state):
     connection = "Online" if status["online"] else "Offline / awaiting data"
     reading = status["reading"]
     content = (
+        f"------------------\n"
         f"☀️ Solar Tracker — {state.tracker_id} 📣\n"
         f"Status: {mode}\nConnection: {connection}\n"
         f"Reason: {status['reason']}\n"
@@ -187,7 +189,7 @@ async def report_if_due(state):
             f"\nTemperature 🌡️ : {reading.get('temperature_c')} °C"
             f" | Humidity 💧 : {reading.get('humidity_pct')}%"
             f"\nLight ☀️ : {reading.get('ambient_light_lux')} lx"
-            f" | Rain detected 🌧️ : {reading.get('rain_detected')}"
+            f" | Rain detected 🌧️ : {reading.get('rain_detected')}\n"
         )
 
     if await stopped_at(state):
@@ -243,13 +245,16 @@ async def lifespan(app):
     state.operator_key = os.getenv("EMERGENCY_STOP_KEY", "").strip()
     state.stopped_at = None
     state.inference_tasks = set()
+    state.next_gemini_call = float("-inf")
     state.reporter_task = None
     state.tracker_id = os.getenv("TRACKER_ID", "tracker-01")
-    state.openai_api_key = os.getenv("OPENAI_API_KEY", "").strip()
-    state.openai_model = os.getenv("OPENAI_MODEL", "").strip() or DEFAULT_MODEL
+    state.gemini_api_key = (
+        os.getenv("GEMINI_API_KEY", "").strip() or os.getenv("GEMENI_API_KEY", "").strip()
+    )
+    state.gemini_model = os.getenv("GEMINI_MODEL", "").strip() or DEFAULT_MODEL
     state.discord_token = os.getenv("DISCORD_BOT_TOKEN", "")
     state.discord_channel = os.getenv("DISCORD_CHANNEL_ID", "")
-    state.report_interval = int(os.getenv("REPORT_INTERVAL_SECONDS", "10800"))
+    state.report_interval = int(os.getenv("REPORT_INTERVAL_SECONDS", "900"))
     if state.report_interval < 1:
         raise RuntimeError("REPORT_INTERVAL_SECONDS must be positive")
     if bool(state.discord_token) != bool(state.discord_channel):
@@ -308,18 +313,26 @@ async def ingest(
             if state.stopped_at:
                 await require_running(state)
             policy = classify(payload, utc_now(), state.settings)
-            task = asyncio.create_task(decide(
-                state.http, payload, policy,
-                api_key=state.openai_api_key, model=state.openai_model,
-            ))
-            state.inference_tasks.add(task)
-            try:
-                payload["tracking"] = await task
-            except asyncio.CancelledError:
-                await require_running(state)
-                raise
-            finally:
-                state.inference_tasks.discard(task)
+            clock_now = asyncio.get_running_loop().time()
+            needs_gemini = policy["mode"] == "WORK" and bool(state.gemini_api_key)
+            if needs_gemini and clock_now < state.next_gemini_call:
+                payload["tracking"] = hold("Waiting for the next 15-minute Gemini check.")
+            else:
+                # Reserve before yielding so simultaneous uploads share the limit.
+                if needs_gemini:
+                    state.next_gemini_call = clock_now + GEMINI_INTERVAL_SECONDS
+                task = asyncio.create_task(decide(
+                    state.http, payload, policy,
+                    api_key=state.gemini_api_key, model=state.gemini_model,
+                ))
+                state.inference_tasks.add(task)
+                try:
+                    payload["tracking"] = await task
+                except asyncio.CancelledError:
+                    await require_running(state)
+                    raise
+                finally:
+                    state.inference_tasks.discard(task)
             await require_running(state)
             inserted = await state.store.append(payload)
             # A concurrent retry may have inserted the same event first.

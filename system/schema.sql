@@ -99,3 +99,5 @@ as $$
 $$;
 revoke all on function public.solar_dashboard_series(text, date) from public, anon, authenticated;
 grant execute on function public.solar_dashboard_series(text, date) to service_role;
+
+notify pgrst, 'reload schema';
