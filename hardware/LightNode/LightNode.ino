@@ -1,6 +1,6 @@
 #include <Arduino.h>
 #include <esp_random.h>
-#include "SolarLink.h"
+#include <SolarLink.h>
 
 // Board: ESP32 Dev Module (ESP-32F / original ESP32).
 constexpr uint8_t kLdrPins[] = {32, 35, 34, 33};  // TL, TR, BL, BR

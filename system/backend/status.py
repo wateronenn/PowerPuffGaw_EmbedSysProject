@@ -48,7 +48,12 @@ def classify(payload: dict, now: datetime, settings: dict) -> dict:
     if humidity is not None and humidity >= settings["humidity"]:
         return {"mode": "REST", "reason": "Humidity reached the configured precaution threshold."}
 
-    if payload.get("rain_detected") is None or humidity is None:
+    rain = payload.get("rain_detected")
+    ldr_only = (
+        settings.get("allow_ldr_only", False) and rain is None and humidity is None
+        and payload.get("ambient_light_lux") is None and payload.get("temperature_c") is None
+    )
+    if (rain is None or humidity is None) and not ldr_only:
         return {"mode": "REST", "reason": "Waiting for rain and humidity readings."}
 
     lux = payload.get("ambient_light_lux")
@@ -60,6 +65,8 @@ def classify(payload: dict, now: datetime, settings: dict) -> dict:
         enough_light = sum(values) / 4 <= settings["max_ldr"]
 
     if enough_light:
+        if ldr_only:
+            return {"mode": "WORK", "reason": "Enough light in LDR-only mode. Weather readings are unavailable."}
         return {"mode": "WORK", "reason": "Enough light, dry rain sensor, humidity below threshold."}
     return {"mode": "REST", "reason": "Insufficient light for the configured work threshold."}
 

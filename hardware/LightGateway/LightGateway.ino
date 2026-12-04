@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <ESP32Servo.h>
-#include "SolarLink.h"
+#include <SolarLink.h>
+#include "CloudLink.h"
 
 // Board: ESP32 Dev Module (ESP-32F / original ESP32).
 constexpr uint8_t kRx = 16, kTx = 17;
@@ -34,6 +35,8 @@ bool haveSample = false, newSample = false, automatic = true;
 bool servosReady = false, pwmFailed = false;
 uint32_t lastReceived = 0, lastMove = 0, lastLog = 0;
 bool driving = false;
+bool emergencyLatched = false, approved = false;
+cloud::Decision approval{};
 float estimatedTiltDeg = kTiltInitialDeg;
 uint32_t lastTiltEstimate = 0;
 int pan = kPanStopUs, tilt = kTiltStopUs;
@@ -75,6 +78,10 @@ void receiveLight() {
     averageRaw = (sample.tl + sample.tr + sample.bl + sample.br) / 4;
     spreadRaw = max(max(sample.tl, sample.tr), max(sample.bl, sample.br))
                 - min(min(sample.tl, sample.tr), min(sample.bl, sample.br));
+    const int panDirection = strcmp(horizontalCommand, "RIGHT") == 0 ? 1
+                           : strcmp(horizontalCommand, "LEFT") == 0 ? -1 : 0;
+    cloud::offer({uint32_t(sample.boot), uint32_t(sample.sequence), lastReceived,
+                  sample.tl, sample.tr, sample.bl, sample.br, panDirection});
   }
 }
 
@@ -140,23 +147,44 @@ void readCommands() {
     const int key = Serial.read();
     if (key == 's' || key == 'c') {
       automatic = false;
+      approved = false;
       operatingMode = "MANUAL_HOLD";
       stopServos();
       printAction();
     }
-    if (key == 'g') { automatic = true; newSample = false; }
+    if (key == 'g') { automatic = true; newSample = approved = false; }
   }
+}
+
+void receiveCloudDecision() {
+  cloud::Decision decision;
+  if (!cloud::next(decision) || emergencyLatched) return;
+  approved = decision.action == cloud::Action::Track && automatic;
+  if (approved) {
+    approval = decision;
+    return;
+  }
+  emergencyLatched = decision.action == cloud::Action::EmergencyStop;
+  operatingMode = emergencyLatched ? "EMERGENCY_STOP" : "AI_HOLD";
+  stopServos();
+  if (emergencyLatched) Serial.println("EMERGENCY_STOP: outputs neutral; a reset is required after clearing the backend latch.");
+}
+
+int direction(int difference) {
+  return difference > kTolerance ? 1 : difference < -kTolerance ? -1 : 0;
 }
 
 void control(uint32_t now) {
   updateTiltEstimate(now);
   const char* hold = nullptr;
   if (pwmFailed) hold = "PWM_FAIL";
+  else if (emergencyLatched) hold = "EMERGENCY_STOP";
   else if (!automatic) hold = "MANUAL_HOLD";
   else if (!fresh(now)) hold = "LINK_HOLD";
+  else if (WiFi.status() != WL_CONNECTED) hold = "NETWORK_HOLD";
   else if (averageRaw > kDarkRawThreshold) hold = "DARK_HOLD";
   else if (spreadRaw <= kHoldSpreadRaw) hold = "SPREAD_HOLD";
-  if (hold) { operatingMode = hold; stopServos(); return; }
+  if (hold) { operatingMode = hold; approved = false; stopServos(); return; }
 
   if (driving) {
     // Also stop early if new light readings no longer request this direction.
@@ -176,11 +204,22 @@ void control(uint32_t now) {
     }
     return;
   }
+  operatingMode = "AI_HOLD";
+  if (!approved) return;
+  if (now - approval.at >= cloud::kApprovalMs || sample.boot != approval.sample.boot) {
+    approved = false;
+    return;
+  }
   operatingMode = "REST_HOLD";
   if (!newSample || now - lastMove < kRestMs) return;
-  newSample = false;
-  const int h = diffH > kTolerance ? 1 : diffH < -kTolerance ? -1 : 0;
-  const int requestedV = diffV > kTolerance ? 1 : diffV < -kTolerance ? -1 : 0;
+  newSample = approved = false;  // One motor burst per backend TRACK decision.
+  const int h = direction(diffH);
+  const int requestedV = direction(diffV);
+  const auto& sent = approval.sample;
+  const int sentH = direction((sent.tl + sent.bl) / 2 - (sent.tr + sent.br) / 2);
+  const int sentV = direction((sent.bl + sent.br) / 2 - (sent.tl + sent.tr) / 2);
+  const int sentAverage = (sent.tl + sent.tr + sent.bl + sent.br) / 4;
+  if (h != sentH || requestedV != sentV || abs(averageRaw - sentAverage) > kHoldSpreadRaw) return;
   const int v = (requestedV > 0 && estimatedTiltDeg >= kTiltMaxDeg)
                 || (requestedV < 0 && estimatedTiltDeg <= kTiltMinDeg) ? 0 : requestedV;
   if (!h && !v) { operatingMode = requestedV ? "TILT_LIMIT_HOLD" : "BALANCED_HOLD"; return; }
@@ -215,15 +254,17 @@ void setup() {
   lastMove = millis();
   lastTiltEstimate = lastMove;
   Serial.printf("LIGHT GATEWAY: PAN G%d, TILT G%d; UART RX16 TX17\n", kPanPin, kTiltPin);
-  Serial.println("CONTINUOUS servo: 100 ms drive, at least 400 ms neutral rest. s/c=stop, g=track.");
+  Serial.println("CONTINUOUS servo: 100 ms drive, at least 400 ms neutral rest. s/c=stop, g=allow fresh AI decisions.");
   Serial.println("PAN_US/TILT_US are pulse commands, NOT measured angles. No measured position or automatic homing.");
   Serial.println("TILT ONLY: estimated limits 70..120 degrees; manually set tilt to 90 BEFORE reset. Speed assumption 180 deg/s requires calibration; not a mechanical safety limit.");
   Serial.println("RAW everywhere: lower=brighter, higher=darker; SPREAD_HOLD when max-min <= 500.");
+  cloud::begin();
 }
 
 void loop() {
   receiveLight();
   readCommands();
+  receiveCloudDecision();
   const uint32_t now = millis();
   control(now);
   if (now - lastLog >= kLogMs) {

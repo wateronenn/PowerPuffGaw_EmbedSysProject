@@ -16,7 +16,7 @@ SENSOR_FIELDS = (
 
 INSTRUCTIONS = (
     "Choose TRACK or HOLD for a solar panel tracker from the supplied sensor snapshot. "
-    "The backend has already checked daylight, rain, humidity, and minimum light. "
+    "The backend has already checked daylight, minimum light, and available weather readings. "
     "The four LDR sensors are named by position. Lower ADC means brighter light. "
     "Compare the average of the two left sensors with the two right sensors, "
     "and the average of the top two with the bottom two. "
