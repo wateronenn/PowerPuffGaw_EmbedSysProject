@@ -1,5 +1,27 @@
 # Solar Tracker boards
 
+## VS Code / PlatformIO
+
+Open the repository root (containing `platformio.ini`) in VS Code with the PlatformIO IDE extension installed. Under PlatformIO **Project Tasks**, expand **LightNode** or **LightGateway**, then select **Build**, **Upload**, or **Monitor**. The default environment is LightNode; always select the environment matching the connected board before uploading. Serial monitors use 115200 baud.
+
+PlatformIO installs the Gateway dependencies and uses the local SolarLink library automatically. The small `main.cpp` files include the existing Arduino sketches so both IDEs use the same firmware.
+
+Before uploading the Gateway, copy `LightGateway/TrackerSecrets.example.h` to `LightGateway/TrackerSecrets.h`, configure Wi-Fi and your computer's LAN backend URL, and match the tracker ID and device key to `system/backend/.env`.
+
+In a PlatformIO terminal, from the repository root:
+
+```powershell
+pio run -e LightNode
+pio run -e LightGateway
+pio run -e LightNode -t upload
+pio run -e LightGateway -t upload
+pio device monitor -b 115200
+```
+
+Connect one board at a time for automatic port detection. With both connected, add `--upload-port COM5` (using the correct port) to an upload command, or `-p COM5` to the monitor command.
+
+## Arduino IDE
+
 Open each sketch separately in Arduino IDE and select **ESP32 Dev Module**. Install the Espressif ESP32 board package, **ESP32Servo**, and **ArduinoJson 7**. Copy the [SolarLink library](libraries/SolarLink) into the `libraries` directory of your Arduino sketchbook.
 
 1. Flash [LightNode.ino](LightNode/LightNode.ino) to the board that reads the four LDRs. Its pins are GPIO 32, 35, 34, and 33 for top left, top right, bottom left, and bottom right. Connect Node TX17 to Gateway RX16, Node RX16 to Gateway TX17, and share ground.
