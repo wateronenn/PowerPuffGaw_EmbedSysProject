@@ -176,7 +176,9 @@ export default function Dashboard() {
   const energyDays = (series?.energy ?? []).filter((day) => day.wh != null);
   const averageEnergy = energyDays.length
     ? energyDays.reduce((total, day) => total + day.wh, 0) / energyDays.length : null;
-  const decisions = [...history].reverse().filter((row) => row.tracking);
+  const decisions = [...history].reverse().filter(
+    (row) => row.tracking && row.tracking.reason !== "Waiting for the next 15-minute Gemini check.",
+  );
   const adc = reading?.ldr_raw;
   const spread = adc ? Math.max(...Object.values(adc)) - Math.min(...Object.values(adc)) : null;
   const mode = stopped ? "Stopped"
