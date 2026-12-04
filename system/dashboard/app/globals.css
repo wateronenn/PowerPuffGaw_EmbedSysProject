@@ -190,3 +190,27 @@ dialog input {
   .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .55rem; }
   .metric { min-height: 5.5rem; }
 }
+
+.tracker-controls { display: flex; flex-wrap: wrap; align-items: start; justify-content: flex-end; gap: .75rem; }
+.ai-check-control { display: grid; gap: .5rem; justify-items: start; max-width: 22rem; }
+.ai-check-message, .ai-check-error { font-size: .8rem; line-height: 1.5; }
+.ai-check-message { color: var(--muted); }
+.ai-check-error { color: var(--red); }
+.secondary-button:disabled { opacity: .5; }
+
+.tab-link { display: inline-flex; align-items: center; justify-content: center; border: 1px solid var(--hickory-cliff); border-radius: .85rem; padding: .8rem 1rem; background: var(--surface); color: var(--text); font-weight: 700; text-decoration: none; }
+.tab-link:hover, .active-tab { border-color: var(--jack-o); color: var(--jack-o); }
+.manual-panel { max-width: 760px; margin-left: auto; margin-right: auto; display: grid; gap: 1.2rem; }
+.manual-state { color: var(--muted); font-size: .9rem; }
+.manual-state.ready { color: var(--green); }
+.manual-error { color: var(--red); }
+.manual-key-form { display: grid; gap: .6rem; max-width: 360px; }
+.manual-key-form input { width: 100%; padding: .8rem; color: var(--text); background: var(--inset); border: 1px solid var(--hickory-cliff); border-radius: .7rem; }
+.direction-pad { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .8rem; width: min(100%, 410px); margin: 1rem auto; }
+.direction-pad button { min-height: 94px; display: grid; place-content: center; gap: .2rem; background: var(--inset); color: var(--text); border: 1px solid var(--hickory-cliff); border-radius: 1rem; font-weight: 700; }
+.direction-pad button span { font-size: 2.1rem; line-height: 1; }
+.direction-pad button:hover:not(:disabled) { border-color: var(--jack-o); background: var(--espresso-brown); }
+.direction-pad button:disabled { opacity: .4; }
+.direction-up { grid-area: 1 / 2; } .direction-left { grid-area: 2 / 1; } .direction-stop { grid-area: 2 / 2; color: var(--red) !important; border-color: var(--red) !important; } .direction-right { grid-area: 2 / 3; } .direction-down { grid-area: 3 / 2; }
+.manual-readouts { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 1rem; }
+.manual-readouts dt { color: var(--muted); font-size: .85rem; } .manual-readouts dd { margin-top: .4rem; font-size: 1.3rem; font-weight: 700; }

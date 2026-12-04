@@ -22,27 +22,49 @@ constexpr char kTrackerRootCa[] = "";
 namespace cloud {
 
 constexpr uint32_t kUploadMs = 5000, kPollMs = 1000, kMaxSampleAgeMs = 800;
-constexpr uint32_t kApprovalMs = 850;
+constexpr uint32_t kWorkStateMaxAgeMs = 15000; // Backend renews WORK about every 5 s.
+constexpr uint32_t kLiveSampleMs = 75; // Match LightNode kSampleMs (not kLogMs).
 
 enum class Action : uint8_t { Hold, Track, EmergencyStop };
+
+enum class ManualDirection : uint8_t { Stop, Up, Down, Left, Right };
+struct ControlState {
+  bool stopped = false, manual = false, leaseValid = false, commandValid = false;
+  ManualDirection direction = ManualDirection::Stop;
+  uint32_t at = 0;
+  char commandId[37] = {};
+};
+constexpr uint32_t kManualControlFreshMs = 1500;
+constexpr uint32_t kManualPulseMs = 100;
+
 
 struct Sample {
   uint32_t boot, sequence, capturedAt;
   int tl, tr, bl, br;
   int panDirection;
+  bool moving;
+  bool motorDriving;
+  const char* motionReason; // Points only to static firmware string literals.
+  int tiltDirection;
+  float tiltEstimate;
+  int balanceThreshold, directionDeadband;
 };
 
 struct Decision {
   Action action;
   uint32_t at;
   Sample sample;
+  char id[37];
 };
 
 static QueueHandle_t samples = nullptr;
 static QueueHandle_t decisions = nullptr;
+static QueueHandle_t liveSamples = nullptr;
+static QueueHandle_t controlUpdates = nullptr;
 
-inline void publish(Action action, const Sample& sample = {}) {
-  const Decision decision{action, millis(), sample};
+inline void publish(Action action, const Sample& sample = {}, const char* id = "") {
+  Decision decision{action, millis(), sample, {}};
+  strlcpy(decision.id, id, sizeof(decision.id));
   xQueueOverwrite(decisions, &decision);
 }
 
@@ -57,10 +79,10 @@ inline void makeEventId(char (&id)[37]) {
            b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
 }
 
-inline int requestWith(WiFiClient& connection, const String& url, String* body, JsonDocument& reply) {
+inline int requestWith(WiFiClient& connection, const String& url, String* body, JsonDocument& reply, uint16_t timeoutMs = 0) {
   HTTPClient http;
-  http.setConnectTimeout(1500);
-  http.setTimeout(body ? 8500 : 1500);
+  http.setConnectTimeout(timeoutMs ? timeoutMs : 1500);
+  http.setTimeout(timeoutMs ? timeoutMs : (body ? 8500 : 1500));
   // HTTP/1.0 keeps the response stream free of chunk framing.
   http.useHTTP10(true);
   if (!http.begin(connection, url)) return -1;
@@ -75,16 +97,16 @@ inline int requestWith(WiFiClient& connection, const String& url, String* body, 
   return status;
 }
 
-inline int request(const String& url, String* body, JsonDocument& reply) {
+inline int request(const String& url, String* body, JsonDocument& reply, uint16_t timeoutMs = 0) {
   if (url.startsWith("https://")) {
     if (!kTrackerRootCa[0] || time(nullptr) < 1700000000) return -1;
     WiFiClientSecure connection;
     connection.setCACert(kTrackerRootCa);
     connection.setHandshakeTimeout(4);
-    return requestWith(connection, url, body, reply);
+    return requestWith(connection, url, body, reply, timeoutMs);
   }
   WiFiClient connection;
-  return requestWith(connection, url, body, reply);
+  return requestWith(connection, url, body, reply, timeoutMs);
 }
 
 enum class Control : uint8_t { Unknown, Running, Stopped };
@@ -99,11 +121,18 @@ inline Control readControl(const String& base) {
   return reply["stopped"].as<bool>() ? Control::Stopped : Control::Running;
 }
 
-inline Action upload(const String& base, const Sample& sample) {
+inline Decision makeDecision(Action action, const Sample& sample, const char* id = "") {
+  Decision decision{action, millis(), sample, {}};
+  strlcpy(decision.id, id, sizeof(decision.id));
+  return decision;
+}
+
+inline Decision upload(const String& base, const Sample& sample) {
   char eventId[37];
   makeEventId(eventId);
   JsonDocument payload;
   payload["event_id"] = eventId;
+  payload["session_tracking"] = true;
   payload["device_id"] = kTrackerId;
   payload["sequence"] = sample.sequence;
   payload["ldr_raw"]["top_left"] = sample.tl;
@@ -111,39 +140,251 @@ inline Action upload(const String& base, const Sample& sample) {
   payload["ldr_raw"]["bottom_left"] = sample.bl;
   payload["ldr_raw"]["bottom_right"] = sample.br;
   payload["pan_command"] = sample.panDirection > 0 ? "RIGHT" : sample.panDirection < 0 ? "LEFT" : "STOPPED";
+  payload["motion_status"] = sample.moving ? "MOVING" : "HOLD";
+  payload["motion_reason"] = sample.motionReason ? sample.motionReason : "WAIT_NODE";
+  payload["motor_driving"] = sample.motorDriving;
+  payload["tilt_command"] = sample.tiltDirection > 0 ? "UP" : sample.tiltDirection < 0 ? "DOWN" : "STOPPED";
+  payload["tilt_est_deg"] = sample.tiltEstimate;
+  payload["tilt_limits_enabled"] = false;
+  payload["balance_threshold"] = sample.balanceThreshold;
+  payload["direction_deadband"] = sample.directionDeadband;
   String body;
   serializeJson(payload, body);
 
   JsonDocument reply;
   const int status = request(base + "/solarMoving", &body, reply);
-  if (status == 423) return Action::EmergencyStop;
+  if (status == 423) return makeDecision(Action::EmergencyStop, sample);
   if (status != 201 || reply["stored"] != true || reply["event_id"] != eventId) {
     Serial.printf("CLOUD_HOLD: upload failed (%d)\n", status);
-    return Action::Hold;
+    return makeDecision(Action::Hold, sample);
   }
   const bool track = reply["mode"] == "WORK" && reply["tracking"]["action"] == "TRACK"
                      && reply["tracking"]["source"] == "llm";
   Serial.printf("AI %s: %s\n", track ? "TRACK" : "HOLD",
                 reply["tracking"]["reason"] | (reply["reason"] | "No valid decision."));
-  return track ? Action::Track : Action::Hold;
+  const char* id = reply["tracking"]["decision_id"] | "";
+  return makeDecision(track && id[0] ? Action::Track : Action::Hold, sample, id);
+}
+
+// Independent task: slow AI requests must not pause the live LDR channel.
+inline void liveWorker(void*) {
+  String base(kTrackerApi);
+  while (base.endsWith("/")) base.remove(base.length() - 1);
+  const bool tls = base.startsWith("https://");
+  WiFiClient plainConnection;
+  WiFiClientSecure secureConnection;
+  if (tls) {
+    secureConnection.setCACert(kTrackerRootCa);
+    secureConnection.setHandshakeTimeout(4);
+  }
+  HTTPClient http;
+  bool initialized = false;
+  uint32_t lastLog = 0;
+  bool announced = false;
+  String body;
+  body.reserve(384);
+  JsonDocument payload, reply;
+  while (true) {
+    if (WiFi.status() != WL_CONNECTED) {
+      if (initialized) {
+        http.setReuse(false);
+        http.end();
+        initialized = false;
+      }
+      announced = false;
+      vTaskDelay(pdMS_TO_TICKS(100));
+      continue;
+    }
+    Sample sample;
+    if (xQueueReceive(liveSamples, &sample, pdMS_TO_TICKS(100)) != pdPASS) continue;
+    const uint32_t age = millis() - sample.capturedAt;
+    if (age >= kMaxSampleAgeMs) continue;
+    if (!initialized) {
+      if (tls && (!kTrackerRootCa[0] || time(nullptr) < 1700000000)) {
+        if (millis() - lastLog >= 5000) {
+          lastLog = millis();
+          Serial.println("LDR_LIVE_FAIL: TLS certificate or network time unavailable");
+        }
+        continue;
+      }
+      WiFiClient& transport = tls ? static_cast<WiFiClient&>(secureConnection) : plainConnection;
+      initialized = http.begin(transport, base + "/solarMoving/live");
+      if (!initialized) {
+        if (millis() - lastLog >= 5000) {
+          lastLog = millis();
+          Serial.println("LDR_LIVE_FAIL: invalid backend URL; HTTP request was not started");
+        }
+        continue;
+      }
+      http.useHTTP10(false);
+      http.setReuse(true);  // Keep one TCP connection instead of opening one per sample.
+      http.setConnectTimeout(1500);
+      http.setTimeout(1500);
+      http.addHeader("X-Device-Key", kDeviceKey);
+      http.addHeader("Content-Type", "application/json");
+    }
+    payload.clear();
+    payload["device_id"] = kTrackerId;
+    payload["boot_id"] = sample.boot;
+    payload["sequence"] = sample.sequence;
+    payload["sample_age_ms"] = age;
+    payload["sample_interval_ms"] = kLiveSampleMs;
+    payload["motion_status"] = sample.moving ? "MOVING" : "HOLD";
+    payload["motion_reason"] = sample.motionReason ? sample.motionReason : "WAIT_NODE";
+    payload["motor_driving"] = sample.motorDriving;
+    payload["pan_command"] = sample.panDirection > 0 ? "RIGHT" : sample.panDirection < 0 ? "LEFT" : "STOPPED";
+    payload["tilt_command"] = sample.tiltDirection > 0 ? "UP" : sample.tiltDirection < 0 ? "DOWN" : "STOPPED";
+    payload["tilt_est_deg"] = sample.tiltEstimate;
+    payload["tilt_limits_enabled"] = false;
+    payload["balance_threshold"] = sample.balanceThreshold;
+    payload["direction_deadband"] = sample.directionDeadband;
+    payload["ldr_raw"]["top_left"] = sample.tl;
+    payload["ldr_raw"]["top_right"] = sample.tr;
+    payload["ldr_raw"]["bottom_left"] = sample.bl;
+    payload["ldr_raw"]["bottom_right"] = sample.br;
+    body = "";
+    serializeJson(payload, body);
+    const int status = http.POST(body);
+    if (status == 423) {
+      publish(Action::EmergencyStop);
+      break;
+    }
+    // getString drains the complete HTTP/1.1 body, including chunk framing,
+    // before the next request reuses this connection.
+    const String responseBody = status > 0 ? http.getString() : String();
+    reply.clear();
+    const bool validReply = status == 200
+        && !deserializeJson(reply, responseBody)
+        && reply["accepted"].is<bool>();
+    if (validReply) {
+      if (!announced) {
+        Serial.printf("LDR_LIVE: keep-alive connected; target %lu ms; AI interval unchanged\n", (unsigned long)kLiveSampleMs);
+        announced = true;
+      }
+    } else {
+      if (millis() - lastLog >= 5000) {
+        lastLog = millis();
+        if (status < 0) {
+          Serial.printf("LDR_LIVE_FAIL: HTTP %d (%s) backend=%s ip=%s RSSI=%d\n", status,
+                        HTTPClient::errorToString(status).c_str(), base.c_str(),
+                        WiFi.localIP().toString().c_str(), WiFi.RSSI());
+        } else {
+          Serial.printf("LDR_LIVE_FAIL: HTTP %d (%s)\n", status,
+                        status == 200 ? "invalid JSON acknowledgement" : "backend rejected live data");
+        }
+      }
+      announced = false;
+      http.setReuse(false);
+      http.end();
+      initialized = false;
+      vTaskDelay(pdMS_TO_TICKS(200));
+    }
+  }
+  http.setReuse(false);
+  http.end();
+  vTaskDelete(nullptr);
+}
+
+// Operator commands arrive independently of slow AI requests. The backend
+// authenticates operator writes; this worker authenticates with the device key.
+inline void controlWorker(void*) {
+  String base(kTrackerApi);
+  while (base.endsWith("/")) base.remove(base.length() - 1);
+  const bool tls = base.startsWith("https://");
+  WiFiClient plain;
+  WiFiClientSecure secure;
+  if (tls) { secure.setCACert(kTrackerRootCa); secure.setHandshakeTimeout(4); }
+  HTTPClient http;
+  bool initialized = false;
+  uint32_t lastError = 0;
+  while (true) {
+    if (WiFi.status() != WL_CONNECTED || (tls && time(nullptr) < 1700000000)) {
+      if (initialized) { http.setReuse(false); http.end(); initialized = false; }
+      vTaskDelay(pdMS_TO_TICKS(200));
+      continue;
+    }
+    if (!initialized) {
+      WiFiClient& connection = tls ? static_cast<WiFiClient&>(secure) : plain;
+      initialized = http.begin(connection, base + "/solarMoving/control?manual_protocol=true");
+      if (!initialized) { vTaskDelay(pdMS_TO_TICKS(200)); continue; }
+      http.useHTTP10(false);
+      http.setReuse(true);
+      http.setConnectTimeout(800);
+      http.setTimeout(800);
+      http.addHeader("X-Device-Key", kDeviceKey);
+    }
+    const uint32_t sentAt = millis();
+    const int status = http.GET();
+    const String body = status > 0 ? http.getString() : String();
+    JsonDocument reply;
+    const bool valid = status == 200 && !deserializeJson(reply, body)
+                       && reply["stopped"].is<bool>() && reply["manual"]["enabled"].is<bool>();
+    if (valid) {
+      ControlState state;
+      state.at = millis();
+      state.stopped = reply["stopped"].as<bool>();
+      state.manual = reply["manual"]["enabled"].as<bool>();
+      state.leaseValid = reply["manual"]["lease_valid"] | false;
+      const auto command = reply["manual"]["command"];
+      const char* id = command["id"] | "";
+      state.commandValid = state.manual && state.leaseValid && id[0]
+          && (command["valid_for_ms"] | 0U) > millis() - sentAt;
+      if (state.commandValid) {
+        strlcpy(state.commandId, id, sizeof(state.commandId));
+        const char* direction = command["direction"] | "STOP";
+        if (strcmp(direction, "UP") == 0) state.direction = ManualDirection::Up;
+        else if (strcmp(direction, "DOWN") == 0) state.direction = ManualDirection::Down;
+        else if (strcmp(direction, "LEFT") == 0) state.direction = ManualDirection::Left;
+        else if (strcmp(direction, "RIGHT") == 0) state.direction = ManualDirection::Right;
+      }
+      xQueueOverwrite(controlUpdates, &state);
+    } else {
+      if (millis() - lastError >= 5000) {
+        lastError = millis();
+        Serial.printf("MANUAL_LINK_FAIL: HTTP %d\n", status);
+      }
+      http.setReuse(false);
+      http.end();
+      initialized = false;
+    }
+    vTaskDelay(pdMS_TO_TICKS(200));
+  }
 }
 
 inline void worker(void*) {
   String base(kTrackerApi);
   while (base.endsWith("/")) base.remove(base.length() - 1);
+  WiFi.onEvent([](WiFiEvent_t, WiFiEventInfo_t info) {
+    Serial.printf("WIFI_DISCONNECTED reason=%u (ESP32 Wi-Fi reason code)\n",
+                  unsigned(info.wifi_sta_disconnected.reason));
+  }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
+  Serial.printf("WIFI_CONNECTING ssid=%s\n", kWifiSsid); // Never log passwords.
   WiFi.begin(kWifiSsid, kWifiPassword);
   if (base.startsWith("https://")) configTime(0, 0, "pool.ntp.org");
 
   Control control = Control::Unknown;
+  bool wasConnected = false;
+  uint32_t lastWifiLog = millis();
   uint32_t lastPoll = millis() - kPollMs, lastUpload = millis() - kUploadMs;
   while (true) {
     const uint32_t now = millis();
     if (WiFi.status() != WL_CONNECTED) {
+      wasConnected = false;
+      if (now - lastWifiLog >= 5000) {
+        lastWifiLog = now;
+        Serial.printf("WIFI_WAIT status=%d; verify hotspot name/password in TrackerSecrets.h\n",
+                      int(WiFi.status()));
+      }
       control = Control::Unknown;
       publish(Action::Hold);
     } else {
+      if (!wasConnected) {
+        wasConnected = true;
+        Serial.printf("WIFI_CONNECTED ip=%s rssi=%d backend=%s\n",
+                      WiFi.localIP().toString().c_str(), WiFi.RSSI(), base.c_str());
+      }
       if (now - lastPoll >= kPollMs) {
         control = readControl(base);
         lastPoll = millis();
@@ -155,7 +396,8 @@ inline void worker(void*) {
           && xQueuePeek(samples, &sample, 0) == pdPASS
           && millis() - sample.capturedAt < kMaxSampleAgeMs) {
         lastUpload = millis();
-        Action action = upload(base, sample);
+        const Decision decision = upload(base, sample);
+        Action action = decision.action;
         if (action == Action::EmergencyStop) break;
         if (action == Action::Track) {
           // Verify the current stop latch after AI inference and before issuing a permit.
@@ -164,7 +406,7 @@ inline void worker(void*) {
           if (control == Control::Stopped) break;
           if (control != Control::Running) action = Action::Hold;
         }
-        publish(action, sample);
+        publish(action, sample, decision.id);
       }
     }
     vTaskDelay(pdMS_TO_TICKS(100));
@@ -182,13 +424,31 @@ inline void begin() {
   }
   samples = xQueueCreate(1, sizeof(Sample));
   decisions = xQueueCreate(1, sizeof(Decision));
-  if (!samples || !decisions || xTaskCreate(worker, "tracker-cloud", 8192, nullptr, 1, nullptr) != pdPASS) {
+  liveSamples = xQueueCreate(1, sizeof(Sample));
+  controlUpdates = xQueueCreate(1, sizeof(ControlState));
+  if (!samples || !decisions || !liveSamples || !controlUpdates) {
+    Serial.println("CLOUD_HOLD: failed to allocate network queues.");
+    return;
+  }
+  if (xTaskCreate(worker, "tracker-cloud", 8192, nullptr, 1, nullptr) != pdPASS) {
     Serial.println("CLOUD_HOLD: failed to start network task.");
+    return;
+  }
+  if (xTaskCreate(liveWorker, "ldr-live", 6144, nullptr, 1, nullptr) != pdPASS) {
+    Serial.println("LDR_LIVE_FAIL: failed to start live task.");
+  }
+  if (xTaskCreate(controlWorker, "manual-control", 6144, nullptr, 1, nullptr) != pdPASS) {
+    Serial.println("MANUAL_LINK_FAIL: failed to start control task.");
   }
 }
 
 inline void offer(const Sample& sample) {
   if (samples) xQueueOverwrite(samples, &sample);
+  if (liveSamples) xQueueOverwrite(liveSamples, &sample);
+}
+
+inline bool nextControl(ControlState& state) {
+  return controlUpdates && xQueueReceive(controlUpdates, &state, 0) == pdPASS;
 }
 
 inline bool next(Decision& decision) {

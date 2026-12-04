@@ -1,22 +1,102 @@
 import asyncio
 import logging
+import json
 import os
 import secrets
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Literal
+from uuid import UUID, uuid4
 
 import httpx
+from pydantic import BaseModel, ConfigDict, StrictBool, Field
 from dotenv import load_dotenv
 from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 
 from decision import DEFAULT_MODEL, decide, hold, log_decision
-from status import THAILAND, Telemetry, classify, describe
+from status import THAILAND, LiveLdr, Telemetry, classify, describe
 
 load_dotenv(Path(__file__).with_name(".env"))
 logger = logging.getLogger("uvicorn.error")
 GEMINI_INTERVAL_SECONDS = 15 * 60
+MANUAL_LEASE_SECONDS = 15
+MANUAL_COMMAND_SECONDS = 1.5
+MANUAL_STATE_PATH = Path(__file__).with_name(".manual-mode.json")
+
+
+class ManualModeInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    lease_id: UUID
+    enabled: StrictBool
+
+
+class ManualCommandInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    lease_id: UUID
+    direction: Literal["UP", "DOWN", "LEFT", "RIGHT", "STOP"]
+    request_no: int = Field(ge=1, le=9007199254740991)
+
+
+def load_manual_mode(path, tracker_id):
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        return saved.get("tracker_id") == tracker_id and saved.get("enabled") is True
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError, AttributeError):
+        logger.warning("Manual mode state could not be read; starting paused in Manual.")
+        return True
+
+
+def persist_manual_mode(state, enabled):
+    path = getattr(state, "manual_state_path", None)
+    if path is None:
+        return
+    try:
+        path.write_text(json.dumps({"tracker_id": state.tracker_id, "enabled": enabled}), encoding="utf-8")
+    except OSError:
+        raise HTTPException(503, "Could not save the control mode.")
+
+
+def require_operator(state, key):
+    if not state.operator_key:
+        raise HTTPException(503, "Operator key is not configured on the backend.")
+    if not secrets.compare_digest(key.encode(), state.operator_key.encode()):
+        raise HTTPException(401, "Invalid operator key.")
+
+
+def manual_view(state):
+    now = asyncio.get_running_loop().time()
+    enabled = bool(getattr(state, "manual_enabled", False))
+    return {
+        "enabled": enabled,
+        "lease_valid": enabled and now < getattr(state, "manual_expires", 0),
+        "gateway_online": now - getattr(state, "last_manual_poll", float("-inf")) < 3,
+    }
+
+
+def manual_control_payload(state):
+    view = manual_view(state)
+    command = getattr(state, "manual_command", None)
+    now = asyncio.get_running_loop().time()
+    view["command"] = None
+    if view["lease_valid"] and command and now < command["expires"]:
+        view["command"] = {
+            "id": command["id"], "direction": command["direction"],
+            "valid_for_ms": int((command["expires"] - now) * 1000),
+        }
+    return view
+
+
+def require_manual_owner(state, lease_id):
+    if not state.manual_enabled or state.manual_lease != str(lease_id):
+        raise HTTPException(409, "This tab does not own manual control.")
+    if not manual_view(state)["lease_valid"]:
+        raise HTTPException(409, "Manual control paused. Reconnect to continue.")
+
 
 
 def utc_now():
@@ -245,12 +325,23 @@ async def lifespan(app):
     state.operator_key = os.getenv("EMERGENCY_STOP_KEY", "").strip()
     state.stopped_at = None
     state.inference_tasks = set()
+    state.live_frame = None
+    state.live_subscribers = set()
     state.next_gemini_call = float("-inf")
+    state.last_ai_decision = None
+    state.manual_enabled = False
+    state.manual_state_path = MANUAL_STATE_PATH
+    state.manual_lease = None
+    state.manual_expires = 0
+    state.manual_command = None
+    state.manual_request_no = 0
+    state.last_manual_poll = float("-inf")
+    state.control_lock = asyncio.Lock()
+    state.control_checked_at = float("-inf")
     state.reporter_task = None
     state.tracker_id = os.getenv("TRACKER_ID", "tracker-01")
-    state.gemini_api_key = (
-        os.getenv("GEMINI_API_KEY", "").strip() or os.getenv("GEMENI_API_KEY", "").strip()
-    )
+    state.manual_enabled = load_manual_mode(state.manual_state_path, state.tracker_id)
+    state.gemini_api_key = os.getenv("GEMENI_API_KEY", "").strip()
     state.gemini_model = os.getenv("GEMINI_MODEL", "").strip() or DEFAULT_MODEL
     state.discord_token = os.getenv("DISCORD_BOT_TOKEN", "")
     state.discord_channel = os.getenv("DISCORD_CHANNEL_ID", "")
@@ -287,6 +378,55 @@ app.add_middleware(
 )
 
 
+@app.post("/solarMoving/live")
+async def live_ldr(request: Request, reading: LiveLdr, x_device_key: str = Header(default="")):
+    """Latest-only RAM telemetry: no database writes, AI calls, or motor permits."""
+    state = request.app.state
+    require_device(state, x_device_key)
+    if reading.device_id != state.tracker_id:
+        raise HTTPException(400, "Unknown device_id")
+    if state.stopped_at:
+        raise HTTPException(423, "Emergency stop is latched.")
+    previous = state.live_frame
+    if previous and previous["boot_id"] == reading.boot_id:
+        difference = (reading.sequence - previous["sequence"]) & 0xFFFFFFFF
+        if difference == 0 or difference >= 0x80000000:
+            return {"accepted": False, "sequence": previous["sequence"]}
+    frame = {**reading.model_dump(), "received_at": utc_now().isoformat()}
+    state.live_frame = frame
+    for queue in tuple(state.live_subscribers):
+        if queue.full():
+            queue.get_nowait()
+        queue.put_nowait(frame)
+    return {"accepted": True, "sequence": reading.sequence}
+
+
+@app.get("/solarMoving/live")
+async def stream_ldr(request: Request):
+    state = request.app.state
+
+    async def events():
+        queue = asyncio.Queue(maxsize=1)
+        state.live_subscribers.add(queue)
+        try:
+            cached = state.live_frame
+            if cached and (utc_now() - datetime.fromisoformat(cached["received_at"])).total_seconds() < 2:
+                queue.put_nowait(cached)
+            yield ": connected\n\n"
+            while not await request.is_disconnected():
+                try:
+                    frame = await asyncio.wait_for(queue.get(), timeout=10)
+                    yield "event: ldr\ndata: " + json.dumps(frame, separators=(",", ":")) + "\n\n"
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+        finally:
+            state.live_subscribers.discard(queue)
+
+    return StreamingResponse(events(), media_type="text/event-stream", headers={
+        "Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no",
+    })
+
+
 @app.post("/solarMoving", status_code=201)
 async def ingest(
     request: Request,
@@ -315,8 +455,14 @@ async def ingest(
             policy = classify(payload, utc_now(), state.settings)
             clock_now = asyncio.get_running_loop().time()
             needs_gemini = policy["mode"] == "WORK" and bool(state.gemini_api_key)
-            if needs_gemini and clock_now < state.next_gemini_call:
-                payload["tracking"] = hold("Waiting for the next 15-minute Gemini check.")
+            if getattr(state, "manual_enabled", False):
+                payload["tracking"] = hold("Manual control is enabled.", "manual")
+            elif needs_gemini and clock_now < state.next_gemini_call:
+                # Waiting for the next check is not a new AI HOLD command.
+                # Reuse the decision ID so Gateway can finish its current
+                # session, without re-opening a completed one on every upload.
+                cached = getattr(state, "last_ai_decision", None) if reading.session_tracking else None
+                payload["tracking"] = cached or hold("Waiting for the next 15-minute Gemini check.")
             else:
                 # Reserve before yielding so simultaneous uploads share the limit.
                 if needs_gemini:
@@ -327,7 +473,10 @@ async def ingest(
                 ))
                 state.inference_tasks.add(task)
                 try:
-                    payload["tracking"] = await task
+                    result = await task
+                    payload["tracking"] = {**result, "decision_id": event_id, "checked_at": utc_now().isoformat()}
+                    if needs_gemini:
+                        state.last_ai_decision = payload["tracking"]
                 except asyncio.CancelledError:
                     await require_running(state)
                     raise
@@ -368,7 +517,31 @@ async def latest(request: Request):
     status = describe(row, utc_now(), state.settings)
     if stamp:
         status.update(mode="STOPPED", reason="Emergency stop is latched.", tracking=None)
-    return {**status, "emergency_stop": {"stopped": bool(stamp), "stopped_at": stamp}}
+    return {**status, "emergency_stop": {"stopped": bool(stamp), "stopped_at": stamp}, "manual": manual_view(state)}
+
+
+@app.post("/solarMoving/ai-check")
+async def request_ai_check(request: Request):
+    """Reset the interval; inference still uses the next fresh device upload."""
+    state = request.app.state
+    try:
+        await require_running(state)
+        if not state.gemini_api_key:
+            raise HTTPException(503, "Gemini API key is not configured.")
+        row = await state.store.latest(state.tracker_id)
+    except httpx.HTTPError:
+        raise HTTPException(503, "Cloud storage unavailable.")
+    if not describe(row, utc_now(), state.settings)["online"]:
+        raise HTTPException(409, "Tracker is offline. Wait for fresh Gateway data.")
+    if state.inference_tasks:
+        raise HTTPException(409, "An AI check is already in progress.")
+    # No await between checking in-flight work and resetting the reservation.
+    state.next_gemini_call = float("-inf")
+    logger.info("AI check requested for %s; waiting for a fresh device upload", state.tracker_id)
+    return {
+        "queued": True,
+        "message": "AI timer reset. The next fresh Gateway upload will be checked; normal light and weather rules still apply.",
+    }
 
 
 @app.post("/solarMoving/emergency-stop")
@@ -389,16 +562,81 @@ async def emergency_stop(request: Request, x_operator_key: str = Header(default=
     return {"stopped": True, "stopped_at": stamp}
 
 
+@app.get("/solarMoving/manual")
+async def manual_status(request: Request):
+    return manual_view(request.app.state)
+
+
+@app.post("/solarMoving/manual/mode")
+async def manual_mode(request: Request, body: ManualModeInput, x_operator_key: str = Header(default="")):
+    state = request.app.state
+    require_operator(state, x_operator_key)
+    try:
+        await require_running(state)
+    except httpx.HTTPError:
+        raise HTTPException(503, "Could not verify the emergency stop state.")
+    now = asyncio.get_running_loop().time()
+    owner = str(body.lease_id)
+    view = manual_view(state)
+    if body.enabled:
+        if not view["gateway_online"]:
+            raise HTTPException(409, "Gateway manual control is offline. Upload the latest Gateway firmware and check Wi-Fi.")
+        if view["lease_valid"] and state.manual_lease != owner:
+            raise HTTPException(409, "Another tab is using manual control.")
+        if not state.manual_enabled or state.manual_lease != owner:
+            state.manual_command = None
+            state.manual_request_no = 0
+        if not state.manual_enabled:
+            persist_manual_mode(state, True)
+        state.manual_enabled = True
+        state.manual_lease = owner
+        state.manual_expires = now + MANUAL_LEASE_SECONDS
+    else:
+        if state.manual_enabled and state.manual_lease != owner:
+            raise HTTPException(409, "This tab does not own manual control.")
+        persist_manual_mode(state, False)
+        state.manual_enabled = False
+        state.manual_command = None
+        state.manual_expires = 0
+    return manual_view(state)
+
+
+@app.post("/solarMoving/manual/command")
+async def manual_command(request: Request, body: ManualCommandInput, x_operator_key: str = Header(default="")):
+    state = request.app.state
+    require_operator(state, x_operator_key)
+    if state.stopped_at:
+        raise HTTPException(423, "Emergency stop is latched.")
+    require_manual_owner(state, body.lease_id)
+    if not manual_view(state)["gateway_online"]:
+        raise HTTPException(409, "Gateway is offline.")
+    if body.request_no <= state.manual_request_no:
+        raise HTTPException(409, "A newer manual request was already received.")
+    state.manual_request_no = body.request_no
+    state.manual_command = {
+        "id": str(uuid4()), "direction": body.direction,
+        "expires": asyncio.get_running_loop().time() + MANUAL_COMMAND_SECONDS,
+    }
+    return {"queued": True, "direction": body.direction, "pulse_ms": {"UP": 150, "DOWN": 50}.get(body.direction, 100)}
+
+
 @app.get("/solarMoving/control")
-async def control(request: Request, response: Response, x_device_key: str = Header(default="")):
+async def control(request: Request, response: Response, x_device_key: str = Header(default=""), manual_protocol: bool = False):
     state = request.app.state
     require_device(state, x_device_key)
     try:
-        stamp = await stopped_at(state)
+        async with state.control_lock:
+            now = asyncio.get_running_loop().time()
+            if now - state.control_checked_at >= 0.5:
+                await stopped_at(state)
+                state.control_checked_at = asyncio.get_running_loop().time()
+            stamp = state.stopped_at
     except httpx.HTTPError:
         raise HTTPException(503, "Could not verify tracker control state.")
+    if manual_protocol:
+        state.last_manual_poll = asyncio.get_running_loop().time()
     response.headers["Cache-Control"] = "no-store"
-    return {"stopped": bool(stamp), "stopped_at": stamp}
+    return {"stopped": bool(stamp), "stopped_at": stamp, "manual": manual_control_payload(state)}
 
 
 @app.get("/solarMoving/dashboard-series")

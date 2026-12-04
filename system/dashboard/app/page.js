@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import Link from "next/link";
 import { EnergyChart, Legend, LineChart, minuteOfDay, rainLegend } from "./charts";
 
 const API = (process.env.NEXT_PUBLIC_API_URL ?? "http://127.0.0.1:8000").replace(/\/$/, "");
@@ -59,6 +60,44 @@ function DashboardClock({ simulatedTime }) {
       </time>
     ) : <span className="clock-detail">Loading clock…</span>}
     {simulatedTime && <span className="clock-detail">Simulated time · {simulatedTime} ICT</span>}
+  </div>;
+}
+
+function CheckAiNow({ disabled }) {
+  const [pending, setPending] = useState(false);
+  const [message, setMessage] = useState("");
+  const [error, setError] = useState(false);
+  const sending = useRef(false);
+
+  async function checkNow() {
+    if (sending.current) return;
+    sending.current = true;
+    setPending(true);
+    setMessage("");
+    setError(false);
+    try {
+      const response = await fetch(`${API}/solarMoving/ai-check`, {
+        method: "POST", signal: AbortSignal.timeout(12000),
+      });
+      const result = await response.json();
+      if (!response.ok || !result.queued) throw new Error(result.detail || "Could not request an AI check.");
+      setMessage(result.message);
+    } catch (failure) {
+      setError(true);
+      setMessage(failure.name === "TimeoutError" || failure instanceof TypeError
+        ? "Could not confirm the request. Check the backend connection and retry."
+        : failure.message);
+    } finally {
+      sending.current = false;
+      setPending(false);
+    }
+  }
+
+  return <div className="ai-check-control">
+    <button type="button" className="secondary-button" disabled={disabled || pending} onClick={checkNow}>
+      {pending ? "Requesting…" : "Check AI now"}
+    </button>
+    {message && <p className={error ? "ai-check-error" : "ai-check-message"} role={error ? "alert" : "status"}>{message}</p>}
   </div>;
 }
 
@@ -125,6 +164,8 @@ export default function Dashboard() {
   const [failed, setFailed] = useState(false);
   const [confirmedStop, setConfirmedStop] = useState(null);
   const [allDecisions, setAllDecisions] = useState(false);
+  const [liveLdr, setLiveLdr] = useState(null);
+  const [liveFresh, setLiveFresh] = useState(false);
 
   useEffect(() => {
     setNow(new Date());
@@ -165,24 +206,69 @@ export default function Dashboard() {
     };
   }, []);
 
+  useEffect(() => {
+    const stream = new EventSource(`${API}/solarMoving/live`);
+    let staleTimer;
+    stream.addEventListener("ldr", (event) => {
+      try {
+        const frame = JSON.parse(event.data);
+        const raw = frame.ldr_raw;
+        if (!raw || !sensors.every(([key]) => Number.isInteger(raw[key]) && raw[key] >= 0 && raw[key] <= 4095)) return;
+        setLiveLdr(frame);
+        setLiveFresh(true);
+        clearTimeout(staleTimer);
+        staleTimer = setTimeout(() => setLiveFresh(false), 2000);
+      } catch { /* Ignore incomplete or malformed frames. */ }
+    });
+    stream.onerror = () => setLiveFresh(false);
+    return () => { clearTimeout(staleTimer); stream.close(); };
+  }, []);
+
   const reading = status?.reading;
   const tracking = status?.tracking;
   const simulatedTime = failed ? null : status?.simulated_time;
   const chartNow = simulatedTime ? null : now;
   const stopped = Boolean(confirmedStop);
+  const manualActive = Boolean(status?.manual?.enabled);
   const wet = reading?.rain_detected;
   const today = series?.energy?.at(-1);
   const samples = series?.samples ?? [];
   const energyDays = (series?.energy ?? []).filter((day) => day.wh != null);
   const averageEnergy = energyDays.length
     ? energyDays.reduce((total, day) => total + day.wh, 0) / energyDays.length : null;
-  const decisions = [...history].reverse().filter(
-    (row) => row.tracking && row.tracking.reason !== "Waiting for the next 15-minute Gemini check.",
-  );
-  const adc = reading?.ldr_raw;
+  const seenDecisions = new Set();
+  const decisions = [...history].reverse().filter((row) => {
+    if (!row.tracking || row.tracking.source === "manual" || row.tracking.reason === "Waiting for the next 15-minute Gemini check.") return false;
+    const id = row.tracking.decision_id ?? row.id;
+    if (seenDecisions.has(id)) return false;
+    seenDecisions.add(id);
+    return true;
+  });
+  const adc = liveLdr?.ldr_raw ?? reading?.ldr_raw;
   const spread = adc ? Math.max(...Object.values(adc)) - Math.min(...Object.values(adc)) : null;
+  const motion = liveFresh ? liveLdr : reading;
+  const motionNotes = {
+    MANUAL_MOVING: "Manual movement requested.",
+    MOVING: motion?.motor_driving ? "Following the brighter side." : "Following light; pausing briefly to read sensors.",
+    BALANCED_HOLD: "Light balanced.",
+    NO_DIRECTION_HOLD: "No clear direction in the light readings.",
+    TRACK_TIMEOUT_HOLD: "Tracking timed out before balance.",
+    TILT_LIMIT_HOLD: "Tilt movement limit reached.",
+    AI_HOLD: "Waiting for operating permission.",
+    AI_REST: "AI/backend requires rest or permission is unavailable.",
+    NETWORK_HOLD: "Waiting for Wi-Fi.", LINK_HOLD: "Waiting for fresh LDR readings.",
+    DARK_HOLD: "Not enough light.", MANUAL_HOLD: "Stopped manually.",
+  };
+  const motionNote = motion?.motion_reason === "MANUAL_MOVING" ? motionNotes.MANUAL_MOVING
+    : manualActive && motion?.motion_reason === "MANUAL_HOLD" ? "Manual control ready."
+    : motion?.motion_status === "MOVING" ? motionNotes.MOVING : motionNotes[motion?.motion_reason];
+  const aiMode = stopped || status?.mode === "REST" || status?.mode === "SLEEP" ? "REST"
+    : failed || !status?.online ? "UNKNOWN"
+    : tracking?.action === "TRACK" ? "WORK" : tracking?.action === "HOLD" ? "REST" : "UNKNOWN";
   const mode = stopped ? "Stopped"
     : !status?.online || failed ? "Unknown"
+    : motion?.motion_status === "MOVING" ? "Moving"
+    : motion?.motion_status === "HOLD" ? "Holding"
     : tracking?.action === "TRACK" ? "Tracking"
     : status.mode === "SLEEP" ? "Sleeping"
     : tracking?.action === "HOLD" ? "Holding"
@@ -197,7 +283,11 @@ export default function Dashboard() {
           <h1>Solar Tracker</h1>
           <DashboardClock simulatedTime={simulatedTime} />
         </div>
-        <EmergencyStop stopped={stopped} onStop={setConfirmedStop} />
+        <div className="tracker-controls">
+          <Link className="tab-link" href="/manual">Manual</Link>
+          <CheckAiNow disabled={stopped || !online || manualActive} />
+          <EmergencyStop stopped={stopped} onStop={setConfirmedStop} />
+        </div>
       </header>
 
       {stopped && <p className="stop-banner" role="status">
@@ -209,7 +299,7 @@ export default function Dashboard() {
         <h2 id="panel-title">Panel status</h2>
         <dl className="metrics">
           <Metric label="Tracker mode" value={mode}
-            note={stopped ? "Emergency stop latched" : failed ? "Backend unavailable" : tracking?.reason ?? status?.reason} />
+            note={stopped ? "Emergency stop latched" : failed ? "Backend unavailable" : `${manualActive ? "Control: MANUAL" : `AI: ${aiMode}`} · ${motionNote ?? tracking?.reason ?? status?.reason ?? "Waiting for data."}`} />
           <Metric label="Water sensor" value={wet == null ? "—" : wet ? "Wet" : "Dry"}
             note={reading?.received_at && `At ${time.format(new Date(reading.received_at))} ICT`}
             className={wet ? "metric-wet" : ""} />
@@ -232,7 +322,10 @@ export default function Dashboard() {
 
       <section className="panel">
         <h2>Light direction (LDR)</h2>
-        <p className="panel-note">Sensor positions match the panel. Brighter cells show stronger light.</p>
+        <p className="panel-note">Sensor positions match the panel. Lower ADC means brighter light.</p>
+        <p className="panel-note" role="status" data-testid="ldr-live-status">
+          {liveLdr ? `${liveFresh ? "Live" : "Live data paused"} · ${liveLdr.sample_interval_ms} ms sample target · Sequence ${liveLdr.sequence}` : "Waiting for live LDR data · showing the last saved reading when available."}
+        </p>
         <div className="ldr-grid">
           {sensors.map(([key, name]) => {
             const value = adc?.[key];
@@ -243,6 +336,7 @@ export default function Dashboard() {
           })}
         </div>
         {spread != null && <p className="panel-note">Maximum difference {numbers.format(spread)} ADC</p>}
+        {motion?.balance_threshold != null && <p className="panel-note">Balance threshold ≤ {motion.balance_threshold} ADC · Axis deadband ±{motion.direction_deadband} ADC</p>}
       </section>
 
       <div className="panel-grid">
@@ -278,8 +372,8 @@ export default function Dashboard() {
           {decisions.length ? <ul className="decisions">
             {decisions.slice(0, allDecisions ? undefined : 5).map((row) => (
               <li key={row.id}>
-                <time dateTime={row.received_at}>{time.format(new Date(row.received_at))}</time>
-                <span className={`decision decision-${row.tracking.action.toLowerCase()}`}>{row.tracking.action}</span>
+                <time dateTime={row.received_at}>{time.format(new Date(row.tracking?.checked_at ?? row.received_at))}</time>
+                <span className={`decision decision-${row.tracking.action.toLowerCase()}`}>{row.tracking.action === "TRACK" ? "WORK" : "REST"}</span>
                 <span>{row.tracking.reason}</span>
               </li>
             ))}
@@ -301,8 +395,9 @@ export default function Dashboard() {
           <dl className="health-metrics">
             <Metric label="Last upload" value={reading?.received_at ? time.format(new Date(reading.received_at)) : "—"} />
             <Metric label="Age of reading" value={format(status?.age_seconds, "s", 0)} />
-            <Metric label="Pan command" value={reading?.pan_command ?? "—"} />
-            <Metric label="Commanded tilt" value={format(reading?.tilt_deg, "°", 0)} />
+            <Metric label="Pan command" value={motion?.pan_command ?? reading?.pan_command ?? "—"} />
+            <Metric label="Estimated tilt" value={format(motion?.tilt_est_deg, "°", 1)}
+              note={motion?.tilt_limits_enabled === false ? "Time estimate only · no angle limits" : "Time estimate only · update Gateway for no angle limits"} />
           </dl>
         </section>
       </div>

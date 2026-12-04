@@ -16,18 +16,23 @@ SENSOR_FIELDS = (
 )
 
 INSTRUCTIONS = (
-    "Choose TRACK or HOLD for a solar panel tracker from the supplied sensor snapshot. "
-    "The backend has already checked daylight, minimum light, and available weather readings. "
-    "The four LDR sensors are named by position. Lower ADC means brighter light. "
-    "Compare the average of the two left sensors with the two right sensors, "
-    "and the average of the top two with the bottom two. "
-    "Choose TRACK if there is a meaningful directional light imbalance suggesting "
-    "that realignment would help. Choose HOLD if light is balanced, the imbalance "
-    "is small or inconsistent, or tracking is uncertain. A single panel power "
-    "reading cannot show whether power is improving. Null readings are unavailable. "
-    "Give one short sentence explaining the decision using the supplied readings. "
-    "Do not specify any motor command or target angle."
+    "Decide operating permission for a solar tracker: TRACK means WORK is allowed; "
+    "HOLD means REST is required. You do not decide alignment or individual moves. "
+    "The backend has already checked daylight, usable light, and available weather readings. "
+    "Lower LDR ADC means brighter light; higher ADC means darker. "
+    "Allow WORK (TRACK) when there is usable light and no unsafe weather condition. "
+    "Require REST (HOLD) when light is unusable across all four sensors or supplied "
+    "weather readings clearly make operation unsuitable. One dark/shaded sensor "
+    "does not mean the whole panel lacks light. Null readings are unavailable, "
+    "and the backend may explicitly allow LDR-only operation. "
+    "Balanced LDR readings are NOT a reason for REST: the gateway stops its motors "
+    "when balanced and resumes on new imbalance while WORK remains allowed. "
+    "Horizontal and vertical light differences are independent, not conflicting. "
+    "The gateway alone computes direction, balance and motor timing from fresh LDRs. "
+    "A single panel-power reading cannot establish efficiency or an improvement. "
+    "Give one short reason about operating conditions, not target angles or motor commands."
 )
+
 
 
 class ModelDecision(BaseModel):

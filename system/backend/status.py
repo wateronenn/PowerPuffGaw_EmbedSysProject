@@ -18,11 +18,33 @@ class LdrReadings(BaseModel):
     bottom_right: int = Field(ge=0, le=4095)
 
 
+class LiveLdr(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    device_id: str = Field(min_length=1, max_length=64)
+    boot_id: int = Field(ge=0, le=0xFFFFFFFF)
+    sequence: int = Field(ge=0, le=0xFFFFFFFF)
+    ldr_raw: LdrReadings
+    sample_age_ms: int = Field(ge=0, lt=800)
+    sample_interval_ms: int = Field(default=75, ge=1, le=60000)
+    motion_status: Literal["MOVING", "HOLD"] | None = None
+    motion_reason: str | None = Field(default=None, max_length=48)
+    motor_driving: StrictBool | None = None
+    pan_command: Literal["LEFT", "RIGHT", "STOPPED"] | None = None
+    tilt_command: Literal["UP", "DOWN", "STOPPED"] | None = None
+    tilt_est_deg: float | None = Field(default=None, allow_inf_nan=False)
+    tilt_limits_enabled: StrictBool | None = None
+    tilt_min_deg: float | None = Field(default=None, ge=0, le=180)
+    tilt_max_deg: float | None = Field(default=None, ge=0, le=180)
+    balance_threshold: int | None = Field(default=None, ge=0, le=4095)
+    direction_deadband: int | None = Field(default=None, ge=0, le=4095)
+
+
 class Telemetry(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     event_id: UUID = Field(default_factory=uuid4)
     device_id: str = Field(min_length=1, max_length=64)
     sequence: int = Field(ge=0)
+    session_tracking: StrictBool = False
     ldr_raw: LdrReadings
     humidity_pct: float | None = Field(default=None, ge=0, le=100)
     temperature_c: float | None = None
@@ -32,6 +54,16 @@ class Telemetry(BaseModel):
     panel_current_ma: float | None = None
     tilt_deg: float | None = Field(default=None, ge=0, le=180)
     pan_command: Literal["LEFT", "RIGHT", "STOPPED"] | None = None
+    tilt_command: Literal["UP", "DOWN", "STOPPED"] | None = None
+    tilt_est_deg: float | None = Field(default=None, allow_inf_nan=False)
+    tilt_limits_enabled: StrictBool | None = None
+    tilt_min_deg: float | None = Field(default=None, ge=0, le=180)
+    tilt_max_deg: float | None = Field(default=None, ge=0, le=180)
+    balance_threshold: int | None = Field(default=None, ge=0, le=4095)
+    direction_deadband: int | None = Field(default=None, ge=0, le=4095)
+    motion_status: Literal["MOVING", "HOLD"] | None = None
+    motion_reason: str | None = Field(default=None, max_length=48)
+    motor_driving: StrictBool | None = None
 
 
 def classify(payload: dict, now: datetime, settings: dict) -> dict:
@@ -62,7 +94,9 @@ def classify(payload: dict, now: datetime, settings: dict) -> dict:
     else:
         # Friend's firmware uses lower ADC values for brighter light.
         values = payload["ldr_raw"].values()
-        enough_light = sum(values) / 4 <= settings["max_ldr"]
+        # REST only when all LDR channels are too dark. One usable bright
+        # channel still allows WORK, with direction/balance handled locally.
+        enough_light = any(value <= settings["max_ldr"] for value in values)
 
     if enough_light:
         if ldr_only:

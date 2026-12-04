@@ -10,3 +10,5 @@ __pycache__/
 /system/simulator/
 /hardware/LightGateway/TrackerSecrets.h
 .txt
+
+system/backend/.manual-mode.json
