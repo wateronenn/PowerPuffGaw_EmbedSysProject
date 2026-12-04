@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <esp_random.h>
 #include <SolarLink.h>
+#include "PanelPower.h"
 
 // Board: ESP32 Dev Module (ESP-32F / original ESP32).
 constexpr uint8_t kLdrPins[] = {32, 35, 34, 33};  // TL, TR, BL, BR
@@ -57,6 +58,7 @@ void setup() {
   analogReadResolution(12);
   for (auto pin : kLdrPins) analogSetPinAttenuation(pin, ADC_11db);
   bootId = esp_random();
+  panelPower::begin();
   Serial.println("LIGHT NODE: TL=G32 TR=G35 BL=G34 BR=G33; UART TX17 RX16");
   Serial.println("RAW: lower=brighter, higher=darker. Mean of 5 readings; new data every 75 ms.");
 }
@@ -83,6 +85,16 @@ void loop() {
     Serial.printf("RAW TL=%d TR=%d BL=%d BR=%d | SEQ=%lu | ACK=%lu LOST=%lu\n",
                   raw[0], raw[1], raw[2], raw[3], (unsigned long)sequence,
                   (unsigned long)acknowledged, (unsigned long)timedOut);
+  }
+  panelPower::Reading panel;
+  if (panelPower::next(panel)) {
+    static uint32_t powerSequence = 0;
+    char powerPayload[100];
+    snprintf(powerPayload, sizeof(powerPayload), "P,%lu,%lu,%lu,%d,%ld,%ld",
+             (unsigned long)bootId, (unsigned long)++powerSequence,
+             (unsigned long)(millis() - panel.at), int(panel.valid),
+             (long)panel.millivolts, (long)panel.microamps);
+    sendFrame(gateway, powerPayload);
   }
   delay(1);
 }

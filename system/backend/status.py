@@ -2,7 +2,7 @@ from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
 from decision import hold
@@ -18,8 +18,23 @@ class LdrReadings(BaseModel):
     bottom_right: int = Field(ge=0, le=4095)
 
 
-class LiveLdr(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+class SensorReadings(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    humidity_pct: float | None = Field(default=None, ge=0, le=100)
+    temperature_c: float | None = None
+    ambient_light_lux: float | None = Field(default=None, ge=0)
+    rain_detected: StrictBool | None = None
+    panel_voltage_v: float | None = Field(default=None, ge=0)
+    panel_current_ma: float | None = None
+    water_raw: int | None = Field(default=None, ge=0, le=4095)
+    water_wet_threshold_raw: int | None = Field(default=None, ge=0, le=4095)
+    water_dry_threshold_raw: int | None = Field(default=None, ge=0, le=4095)
+    sensor_status: dict[Literal["dht22", "bh1750", "water", "ina219"], Literal["ok", "unavailable", "stale", "analog_input"]] | None = None
+    sensor_age_ms: dict[Literal["dht22", "bh1750", "water", "ina219"], Annotated[int, Field(ge=0, le=0xFFFFFFFF)]] | None = None
+
+
+class LiveLdr(SensorReadings):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     device_id: str = Field(min_length=1, max_length=64)
     boot_id: int = Field(ge=0, le=0xFFFFFFFF)
     sequence: int = Field(ge=0, le=0xFFFFFFFF)
@@ -39,19 +54,13 @@ class LiveLdr(BaseModel):
     direction_deadband: int | None = Field(default=None, ge=0, le=4095)
 
 
-class Telemetry(BaseModel):
+class Telemetry(SensorReadings):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     event_id: UUID = Field(default_factory=uuid4)
     device_id: str = Field(min_length=1, max_length=64)
     sequence: int = Field(ge=0)
     session_tracking: StrictBool = False
     ldr_raw: LdrReadings
-    humidity_pct: float | None = Field(default=None, ge=0, le=100)
-    temperature_c: float | None = None
-    ambient_light_lux: float | None = Field(default=None, ge=0)
-    rain_detected: StrictBool | None = None
-    panel_voltage_v: float | None = Field(default=None, ge=0)
-    panel_current_ma: float | None = None
     tilt_deg: float | None = Field(default=None, ge=0, le=180)
     pan_command: Literal["LEFT", "RIGHT", "STOPPED"] | None = None
     tilt_command: Literal["UP", "DOWN", "STOPPED"] | None = None

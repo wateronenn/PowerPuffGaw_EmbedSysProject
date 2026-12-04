@@ -13,6 +13,7 @@ logger = logging.getLogger("uvicorn.error")
 SENSOR_FIELDS = (
     "ldr_raw", "ambient_light_lux", "rain_detected", "humidity_pct",
     "temperature_c", "panel_voltage_v", "panel_current_ma", "tilt_deg",
+    "water_raw", "water_wet_threshold_raw", "water_dry_threshold_raw", "sensor_status", "sensor_age_ms",
 )
 
 INSTRUCTIONS = (
@@ -31,6 +32,9 @@ INSTRUCTIONS = (
     "The gateway alone computes direction, balance and motor timing from fresh LDRs. "
     "A single panel-power reading cannot establish efficiency or an improvement. "
     "Give one short reason about operating conditions, not target angles or motor commands."
+    "Water raw ADC is a contact-water measurement, not a prediction of future rain. "
+    "rain_detected uses the calibrated wet/dry thresholds. Unavailable/stale sensors have null values. "
+    "The analog_input status cannot confirm that the water module is physically connected."
 )
 
 
