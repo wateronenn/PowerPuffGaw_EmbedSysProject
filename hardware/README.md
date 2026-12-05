@@ -169,3 +169,64 @@ Manual mode is preserved across backend restarts in an ignored local
 so motors stay paused until the operator reconnects or chooses Return to Auto.
 This prevents a backend update from silently switching an active Manual session
 back to automatic tracking. This file contains only tracker ID and mode, no key.
+
+
+## Added physical sensors (ESP-32F, December 2026)
+
+The existing control functions, servo pulse widths/durations, Auto/Manual state machine,
+LDR pins and 75 ms R/A protocol are unchanged. Upload **both** sketches for the new
+sensor path. The Node sends a separate CRC-protected `P` frame once per INA219
+measurement; these latest-only power frames do not alter LDR acknowledgements/retries.
+
+| Board | Device | Connections |
+|---|---|---|
+| Node | INA219 | SDA21, SCL22, VCC3V3, GND; default address 0x40 |
+| Gateway | BH1750FVI | DAT21, SCL18, VCC3V3, GND, ADDR to GND (0x23) |
+| Gateway | DHT22 | DATA19, VCC3V3, GND |
+| Gateway | Water sensor | S34, +3V3, -GND |
+
+Keep Node LDR TL/TR/BL/BR at 32/35/34/33, Gateway Pan23/Tilt22, and crossed
+UART TX17/RX16 with common ground. These are two separate I2C buses; Gateway
+GPIO22 remains servo-only. Use the complete circuit in `docs/design/`.
+
+Arduino IDE dependency: install **DHT sensor library for ESPx by beegee_tokyo**
+(DHTesp, 1.19.0). It is already installed on this notebook; PlatformIO lists it
+in `platformio.ini`. INA219 and BH1750 use the ESP32 Wire library directly.
+
+`LightNode/PanelPower.h` reads INA219 bus/shunt registers every 1 s. The
+`kShuntOhms=0.1` default assumes an R100 breakout shunt; check the marking.
+Voltage includes the shunt drop (panel VIN+), current is signed mA, and power is
+volts multiplied by mA / 1000. The load resistor is required for useful current.
+Negative current is retained as a wiring/noise diagnostic, not forced to zero.
+
+`LightGateway/GatewaySensors.h` reads DHT22 every 2.2 s and BH1750/water about
+every 200 ms, in a separate sensor task. Water thresholds default to wet >=1500,
+dry <=1200 ADC (hysteresis); **calibrate from actual dry/wet Serial readings**.
+A bare DHT22 needs its DATA pull-up. ADC alone cannot detect a disconnected
+water module; the dashboard correctly labels it "connection unverified".
+
+Fresh values go to both the existing saved-telemetry path (5 s) and live SSE.
+Expired, failed or not-yet-read values are JSON null / dashboard dashes; zero lux
+and dry=false remain valid readings. Power expires after 5 s, environment after
+6 s. Node boot IDs prevent old power values from mixing with a restarted Node.
+Sensor status and age are included in the payload and Gemini input. The
+existing weather rules and 15-minute AI schedule still apply; Check AI now
+still requests a new check, and Manual still does not call AI.
+
+Restart the backend for the added API fields, refresh the dashboard, then
+upload both boards. Hardware operation and dry/wet calibration must be checked
+on the real assembly; compilation and mock tests do not prove wiring is correct.
+
+
+## Hotspot IP recovery
+
+Gateway retries after 30 seconds without a usable IP and logs association/IP
+readiness separately. Current local `TrackerSecrets.h` defines static station
+IP `172.20.10.3`, router/DNS `172.20.10.1`, and mask `255.255.255.240` for the
+current khing hotspot. This reuses the ESP32 address previously assigned by
+DHCP and matches the scoped firewall rule. Backend remains `172.20.10.2:8000`.
+
+Remove the four `TRACKER_WIFI_*` static-address definitions to return to DHCP.
+Recheck the subnet and address availability if the hotspot/network changes.
+The sample secrets file leaves this optional configuration commented out.
+An IP-ready log does not by itself prove TCP access or successful cloud upload.

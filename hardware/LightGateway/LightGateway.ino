@@ -59,6 +59,7 @@ bool fresh(uint32_t now) {
 
 void receiveLight() {
   while (char* message = reader.next(node)) {
+    if (trackerSensors::receivePower(message)) continue;
     LightSample incoming;
     int end = 0;
     const int fields = sscanf(message, "R,%lu,%lu,%d,%d,%d,%d%n",
@@ -87,11 +88,14 @@ void receiveLight() {
                 - min(min(sample.tl, sample.tr), min(sample.bl, sample.br));
     const int panDirection = strcmp(horizontalCommand, "RIGHT") == 0 ? 1
                            : strcmp(horizontalCommand, "LEFT") == 0 ? -1 : 0;
-    cloud::offer({uint32_t(sample.boot), uint32_t(sample.sequence), lastReceived,
+    cloud::Sample outgoing{uint32_t(sample.boot), uint32_t(sample.sequence), lastReceived,
                   sample.tl, sample.tr, sample.bl, sample.br, panDirection,
                   (strcmp(operatingMode, "MOVING") == 0 || strcmp(operatingMode, "MANUAL_MOVING") == 0), driving, operatingMode,
                   strcmp(verticalCommand, "UP") == 0 ? 1 : strcmp(verticalCommand, "DOWN") == 0 ? -1 : 0,
-                  estimatedTiltDeg, kHoldSpreadRaw, kTolerance});
+                  estimatedTiltDeg, kHoldSpreadRaw, kTolerance};
+    outgoing.environment = trackerSensors::snapshot();
+    outgoing.power = trackerSensors::powerSnapshot();
+    cloud::offer(outgoing);
   }
 }
 
@@ -363,6 +367,7 @@ void setup() {
   Serial.println("PAN_US/TILT_US are pulse commands, NOT measured angles. No measured position or automatic homing.");
   Serial.println("NO_ANGLE_LIMIT: Auto and Manual use no software angle bounds. Tilt estimate is display-only. Pulse timeout, link checks and emergency stop remain active.");
   Serial.println("RAW everywhere: lower=brighter, higher=darker; BALANCED_HOLD when max-min <= 250.");
+  trackerSensors::begin();
   cloud::begin();
 }
 

@@ -230,7 +230,10 @@ export default function Dashboard() {
   const chartNow = simulatedTime ? null : now;
   const stopped = Boolean(confirmedStop);
   const manualActive = Boolean(status?.manual?.enabled);
-  const wet = reading?.rain_detected;
+  const sensorReading = liveFresh && liveLdr?.sensor_status ? liveLdr : reading;
+  const panelPower = sensorReading?.panel_voltage_v == null || sensorReading?.panel_current_ma == null
+    ? null : sensorReading.panel_voltage_v * sensorReading.panel_current_ma / 1000;
+  const wet = sensorReading?.rain_detected;
   const today = series?.energy?.at(-1);
   const samples = series?.samples ?? [];
   const energyDays = (series?.energy ?? []).filter((day) => day.wh != null);
@@ -301,11 +304,11 @@ export default function Dashboard() {
           <Metric label="Tracker mode" value={mode}
             note={stopped ? "Emergency stop latched" : failed ? "Backend unavailable" : `${manualActive ? "Control: MANUAL" : `AI: ${aiMode}`} · ${motionNote ?? tracking?.reason ?? status?.reason ?? "Waiting for data."}`} />
           <Metric label="Water sensor" value={wet == null ? "—" : wet ? "Wet" : "Dry"}
-            note={reading?.received_at && `At ${time.format(new Date(reading.received_at))} ICT`}
+            note={sensorReading?.water_raw == null ? "Waiting for water ADC reading" : `Raw ${sensorReading.water_raw} ADC · wet ≥ ${sensorReading.water_wet_threshold_raw ?? "—"} / dry ≤ ${sensorReading.water_dry_threshold_raw ?? "—"}`}
             className={wet ? "metric-wet" : ""} />
-          <Metric label="Output power" value={format(reading?.panel_power_w, "W")} />
-          <Metric label="Panel voltage" value={format(reading?.panel_voltage_v, "V")} />
-          <Metric label="Panel current" value={format(reading?.panel_current_ma, "mA")} />
+          <Metric label="Output power" value={format(panelPower, "W", 4)} />
+          <Metric label="Panel voltage" value={format(sensorReading?.panel_voltage_v, "V")} />
+          <Metric label="Panel current" value={format(sensorReading?.panel_current_ma, "mA")} />
           <Metric label="Energy today" value={format(today?.wh, "Wh")} className="metric-energy"
             note={series?.peak ? `Peak ${format(series.peak.power_w, "W")} at ${time.format(new Date(series.peak.at))}` : null} />
         </dl>
@@ -342,13 +345,13 @@ export default function Dashboard() {
       <div className="panel-grid">
         <section className="panel compact-chart">
           <h2>Temperature &amp; humidity</h2>
-          <p className="accent summary">{format(reading?.temperature_c, "°C")} · {format(reading?.humidity_pct, "% RH")}{wet != null && ` · Rain ${wet ? "wet" : "dry"}`}</p>
+          <p className="accent summary">{format(sensorReading?.temperature_c, "°C")} · {format(sensorReading?.humidity_pct, "% RH")}{wet != null && ` · Rain ${wet ? "wet" : "dry"}`}</p>
           <LineChart label="Today's temperature and relative humidity with wet periods shaded" rows={samples} series={climateSeries} now={chartNow} unit="°C" secondaryUnit />
           <Legend items={[...climateSeries, rainLegend]} />
         </section>
         <section className="panel compact-chart">
           <h2>Ambient light (BH1750)</h2>
-          <p className="accent summary">{format(reading?.ambient_light_lux, "lx")}</p>
+          <p className="accent summary">{format(sensorReading?.ambient_light_lux, "lx")}</p>
           <LineChart label="Today's ambient light in lux with wet periods shaded" rows={samples} series={lightSeries} now={chartNow} unit="lx" />
         </section>
       </div>
@@ -392,6 +395,13 @@ export default function Dashboard() {
             <div><strong>Backend API</strong><p>{stopped ? "Emergency stop latched" : "Telemetry and tracking decisions"}</p></div>
             <span className="health-state">{failed ? "Unreachable" : status ? "Connected" : "Connecting"}</span>
           </div>
+          {sensorReading?.sensor_status && <div className="sensor-health" aria-label="Sensor readings status">
+            {[["ina219", "INA219 · Node SDA21/SCL22"], ["bh1750", "BH1750 · Gateway DAT21/SCL18"],
+              ["dht22", "DHT22 · Gateway G19"], ["water", "Water · Gateway G34"]].map(([key, label]) => (
+              <p key={key}><strong>{label}</strong>: {sensorReading.sensor_status[key] === "ok" ? "Reading" : sensorReading.sensor_status[key] === "analog_input" ? "ADC reading · connection unverified" : sensorReading.sensor_status[key] === "stale" ? "Waiting for fresh data" : "Unavailable"}</p>
+            ))}
+            <p className="panel-note">Weather/power readings update independently of the 75 ms LDR stream. Water thresholds need dry/wet calibration.</p>
+          </div>}
           <dl className="health-metrics">
             <Metric label="Last upload" value={reading?.received_at ? time.format(new Date(reading.received_at)) : "—"} />
             <Metric label="Age of reading" value={format(status?.age_seconds, "s", 0)} />

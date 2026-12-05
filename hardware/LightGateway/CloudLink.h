@@ -7,6 +7,7 @@
 #include <WiFiClientSecure.h>
 #include <esp_random.h>
 #include <time.h>
+#include "GatewaySensors.h"
 
 #if __has_include("TrackerSecrets.h")
 #include "TrackerSecrets.h"
@@ -48,6 +49,9 @@ struct Sample {
   int tiltDirection;
   float tiltEstimate;
   int balanceThreshold, directionDeadband;
+  trackerSensors::Environment environment;
+  trackerSensors::Power power;
+
 };
 
 struct Decision {
@@ -127,6 +131,39 @@ inline Decision makeDecision(Action action, const Sample& sample, const char* id
   return decision;
 }
 
+
+// Sensor values belong to this Sample snapshot. Age them again at send time so
+// delayed cloud work can never present a stale measurement as a fresh zero.
+inline void addSensors(JsonDocument& payload, const Sample& sample) {
+  const uint32_t now = millis();
+  const auto& env = sample.environment;
+  const auto& panel = sample.power;
+  const bool dhtFresh = env.dhtAt && now - env.dhtAt < trackerSensors::kEnvironmentMaxAgeMs;
+  const bool lightFresh = env.lightAt && now - env.lightAt < trackerSensors::kEnvironmentMaxAgeMs;
+  const bool waterFresh = env.waterAt && now - env.waterAt < trackerSensors::kEnvironmentMaxAgeMs;
+  const bool powerFresh = panel.valid && panel.boot == sample.boot && now - panel.at < trackerSensors::kPowerMaxAgeMs;
+  payload["temperature_c"] = nullptr; payload["humidity_pct"] = nullptr;
+  payload["ambient_light_lux"] = nullptr; payload["rain_detected"] = nullptr;
+  payload["water_raw"] = nullptr; payload["panel_voltage_v"] = nullptr; payload["panel_current_ma"] = nullptr;
+  if (dhtFresh && isfinite(env.temperature) && isfinite(env.humidity)) {
+    payload["temperature_c"] = env.temperature; payload["humidity_pct"] = env.humidity;
+  }
+  if (lightFresh && isfinite(env.lux)) payload["ambient_light_lux"] = env.lux;
+  if (waterFresh && env.waterRaw >= 0) { payload["water_raw"] = env.waterRaw; payload["rain_detected"] = env.wet; }
+  if (powerFresh) { payload["panel_voltage_v"] = panel.voltage; payload["panel_current_ma"] = panel.current; }
+  payload["water_wet_threshold_raw"] = trackerSensors::kWaterWetRaw;
+  payload["water_dry_threshold_raw"] = trackerSensors::kWaterDryRaw;
+  payload["sensor_status"]["dht22"] = !dhtFresh ? "stale" : isfinite(env.temperature) && isfinite(env.humidity) ? "ok" : "unavailable";
+  payload["sensor_status"]["bh1750"] = !lightFresh ? "stale" : isfinite(env.lux) ? "ok" : "unavailable";
+  payload["sensor_status"]["water"] = waterFresh ? "analog_input" : "stale"; // ADC cannot prove a module is connected.
+  payload["sensor_status"]["ina219"] = panel.boot != sample.boot || now - panel.at >= trackerSensors::kPowerMaxAgeMs
+                                         ? "stale" : panel.valid ? "ok" : "unavailable";
+  if (env.dhtAt) payload["sensor_age_ms"]["dht22"] = now - env.dhtAt;
+  if (env.lightAt) payload["sensor_age_ms"]["bh1750"] = now - env.lightAt;
+  if (env.waterAt) payload["sensor_age_ms"]["water"] = now - env.waterAt;
+  if (panel.boot == sample.boot) payload["sensor_age_ms"]["ina219"] = now - panel.at;
+}
+
 inline Decision upload(const String& base, const Sample& sample) {
   char eventId[37];
   makeEventId(eventId);
@@ -148,6 +185,7 @@ inline Decision upload(const String& base, const Sample& sample) {
   payload["tilt_limits_enabled"] = false;
   payload["balance_threshold"] = sample.balanceThreshold;
   payload["direction_deadband"] = sample.directionDeadband;
+  addSensors(payload, sample);
   String body;
   serializeJson(payload, body);
 
@@ -156,6 +194,7 @@ inline Decision upload(const String& base, const Sample& sample) {
   if (status == 423) return makeDecision(Action::EmergencyStop, sample);
   if (status != 201 || reply["stored"] != true || reply["event_id"] != eventId) {
     Serial.printf("CLOUD_HOLD: upload failed (%d)\n", status);
+    
     return makeDecision(Action::Hold, sample);
   }
   const bool track = reply["mode"] == "WORK" && reply["tracking"]["action"] == "TRACK"
@@ -242,6 +281,7 @@ inline void liveWorker(void*) {
     payload["ldr_raw"]["top_right"] = sample.tr;
     payload["ldr_raw"]["bottom_left"] = sample.bl;
     payload["ldr_raw"]["bottom_right"] = sample.br;
+    addSensors(payload, sample);
     body = "";
     serializeJson(payload, body);
     const int status = http.POST(body);
@@ -268,9 +308,13 @@ inline void liveWorker(void*) {
           Serial.printf("LDR_LIVE_FAIL: HTTP %d (%s) backend=%s ip=%s RSSI=%d\n", status,
                         HTTPClient::errorToString(status).c_str(), base.c_str(),
                         WiFi.localIP().toString().c_str(), WiFi.RSSI());
+                        Serial.printf("LDR_LIVE_FAIL: HTTP %d body=%s\n",
+              status, responseBody.c_str());
         } else {
-          Serial.printf("LDR_LIVE_FAIL: HTTP %d (%s)\n", status,
-                        status == 200 ? "invalid JSON acknowledgement" : "backend rejected live data");
+          /*Serial.printf("LDR_LIVE_FAIL: HTTP %d (%s)\n", status,
+                        status == 200 ? "invalid JSON acknowledgement" : "backend rejected live data");*/
+                        Serial.printf("LDR_LIVE_FAIL: HTTP %d body=%s\n",
+              status, responseBody.c_str());
         }
       }
       announced = false;
@@ -351,22 +395,64 @@ inline void controlWorker(void*) {
   }
 }
 
+constexpr uint32_t kWifiRetryMs = 30000;
+inline bool wifiRetryDue(uint32_t now, uint32_t startedAt, bool connected) {
+  return !connected && uint32_t(now - startedAt) >= kWifiRetryMs;
+}
+inline const char* wifiWaitReason(int status) {
+  switch (status) {
+    case WL_IDLE_STATUS: return "association/IP not ready; this alone does not prove a password error";
+    case WL_NO_SSID_AVAIL: return "hotspot not found";
+    case WL_CONNECT_FAILED: return "connection/authentication failed; check disconnect reason";
+    case WL_CONNECTION_LOST: return "Wi-Fi link lost";
+    default: return "disconnected or reconnecting";
+  }
+}
+inline void startWifiAttempt() {
+#if defined(TRACKER_WIFI_STATIC_IP) && defined(TRACKER_WIFI_GATEWAY) && defined(TRACKER_WIFI_SUBNET) && defined(TRACKER_WIFI_DNS)
+  IPAddress ip, gateway, subnet, dns;
+  if (!ip.fromString(TRACKER_WIFI_STATIC_IP) || !gateway.fromString(TRACKER_WIFI_GATEWAY)
+      || !subnet.fromString(TRACKER_WIFI_SUBNET) || !dns.fromString(TRACKER_WIFI_DNS)
+      || !WiFi.config(ip, gateway, subnet, dns)) {
+    Serial.println("WIFI_IP_CONFIG_FAILED: check static network settings; retrying later.");
+    return;
+  }
+  Serial.printf("WIFI_STATIC_IP ip=%s gateway=%s mask=%s\n",
+                ip.toString().c_str(), gateway.toString().c_str(), subnet.toString().c_str());
+#else
+  const IPAddress automaticIp(0, 0, 0, 0);
+  if (!WiFi.config(automaticIp, automaticIp, automaticIp)) {
+    Serial.println("WIFI_DHCP_INIT_FAILED: could not restart DHCP; will retry.");
+    return;
+  }
+  Serial.println("WIFI_IP_MODE: automatic DHCP.");
+#endif
+  Serial.printf("WIFI_CONNECTING ssid=%s\n", kWifiSsid); // Never log passwords.
+  WiFi.begin(kWifiSsid, kWifiPassword);
+}
+
 inline void worker(void*) {
   String base(kTrackerApi);
   while (base.endsWith("/")) base.remove(base.length() - 1);
-  WiFi.onEvent([](WiFiEvent_t, WiFiEventInfo_t info) {
-    Serial.printf("WIFI_DISCONNECTED reason=%u (ESP32 Wi-Fi reason code)\n",
-                  unsigned(info.wifi_sta_disconnected.reason));
-  }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+  WiFi.onEvent([](WiFiEvent_t event, WiFiEventInfo_t info) {
+    if (event == ARDUINO_EVENT_WIFI_STA_CONNECTED)
+      Serial.println("WIFI_LINK_UP: associated with hotspot; waiting for IP readiness.");
+    else if (event == ARDUINO_EVENT_WIFI_STA_GOT_IP)
+      Serial.println("WIFI_GOT_IP: network address is ready.");
+    else if (event == ARDUINO_EVENT_WIFI_STA_LOST_IP)
+      Serial.println("WIFI_LOST_IP: waiting to obtain an IP address again.");
+    else if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED)
+      Serial.printf("WIFI_DISCONNECTED reason=%u (ESP32 Wi-Fi reason code)\n",
+                    unsigned(info.wifi_sta_disconnected.reason));
+  });
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
-  Serial.printf("WIFI_CONNECTING ssid=%s\n", kWifiSsid); // Never log passwords.
-  WiFi.begin(kWifiSsid, kWifiPassword);
+  startWifiAttempt();
   if (base.startsWith("https://")) configTime(0, 0, "pool.ntp.org");
 
   Control control = Control::Unknown;
   bool wasConnected = false;
-  uint32_t lastWifiLog = millis();
+  uint32_t lastWifiLog = millis(), wifiAttemptStarted = millis();
   uint32_t lastPoll = millis() - kPollMs, lastUpload = millis() - kUploadMs;
   while (true) {
     const uint32_t now = millis();
@@ -374,16 +460,27 @@ inline void worker(void*) {
       wasConnected = false;
       if (now - lastWifiLog >= 5000) {
         lastWifiLog = now;
-        Serial.printf("WIFI_WAIT status=%d; verify hotspot name/password in TrackerSecrets.h\n",
-                      int(WiFi.status()));
+        Serial.printf("WIFI_WAIT status=%d; %s; retry after %lu s without IP\n",
+                      int(WiFi.status()), wifiWaitReason(int(WiFi.status())),
+                      (unsigned long)(kWifiRetryMs / 1000));
       }
       control = Control::Unknown;
       publish(Action::Hold);
+      if (wifiRetryDue(now, wifiAttemptStarted, false)) {
+        Serial.println("WIFI_RETRY: no usable connection for 30 s; reconnecting with configured IP mode.");
+        WiFi.disconnect(false, false); // Neither turn the radio off nor erase credentials.
+        vTaskDelay(pdMS_TO_TICKS(200));
+        startWifiAttempt();
+        wifiAttemptStarted = millis();
+      }
     } else {
+      wifiAttemptStarted = now;
       if (!wasConnected) {
         wasConnected = true;
         Serial.printf("WIFI_CONNECTED ip=%s rssi=%d backend=%s\n",
                       WiFi.localIP().toString().c_str(), WiFi.RSSI(), base.c_str());
+        Serial.printf("WIFI_NETWORK gateway=%s mask=%s\n",
+                      WiFi.gatewayIP().toString().c_str(), WiFi.subnetMask().toString().c_str());
       }
       if (now - lastPoll >= kPollMs) {
         control = readControl(base);

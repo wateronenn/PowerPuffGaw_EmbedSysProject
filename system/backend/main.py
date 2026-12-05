@@ -108,9 +108,9 @@ def load_settings():
         "day_start": int(os.getenv("DAY_START_HOUR", "6")),
         "night_start": int(os.getenv("NIGHT_START_HOUR", "18")),
         "humidity": float(os.getenv("REST_HUMIDITY_PCT", "90")),
-        "min_lux": float(os.getenv("WORK_MIN_LUX", "1000")),
+        "min_lux": float(os.getenv("WORK_MIN_LUX", "200")),
         "max_ldr": float(os.getenv("WORK_MAX_LDR", "1800")),
-        "allow_ldr_only": os.getenv("ALLOW_LDR_ONLY_TRACKING", "").lower() == "true",
+        "allow_ldr_only": os.getenv("ALLOW_LDR_ONLY_TRACKING", "true").strip().lower() == "true",
         "stale_after": float(os.getenv("STALE_AFTER_SECONDS", "30")),
     }
     if not 0 <= values["day_start"] < values["night_start"] <= 24:
