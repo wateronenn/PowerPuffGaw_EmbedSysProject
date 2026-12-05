@@ -112,7 +112,7 @@ void updateTiltEstimate(uint32_t now) {
   lastTiltEstimate = now;
   const int direction = strcmp(verticalCommand, "UP") == 0 ? 1
                       : strcmp(verticalCommand, "DOWN") == 0 ? -1 : 0;
-  estimatedTiltDeg += direction * elapsed * kTiltEstimatedDegPerSec / 1000.0f;
+  estimatedTiltDeg += direction * (float)elapsed * kTiltEstimatedDegPerSec / 1000.0f;
 }
 
 void printAction() {

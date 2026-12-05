@@ -226,7 +226,7 @@ export default function Dashboard() {
     let seriesTimer;
     const refresh = async () => {
       const [latest, recent] = await Promise.allSettled([
-        read("latest", controller.signal), read("history?limit=50", controller.signal),
+        read("latest", controller.signal), read("history?limit=200", controller.signal),
       ]);
       if (controller.signal.aborted) return;
       setFailed(latest.status === "rejected");
@@ -299,13 +299,23 @@ export default function Dashboard() {
   const averageEnergy = energyDays.length
     ? energyDays.reduce((total, day) => total + day.wh, 0) / energyDays.length : null;
   const seenDecisions = new Set();
-  const decisions = [...history].reverse().filter((row) => {
+  const decisionRows = [...history].reverse().filter((row) => {
     if (!row.tracking || row.tracking.source === "manual" || row.tracking.reason === "Waiting for the next 15-minute Gemini check.") return false;
     const id = row.tracking.decision_id ?? row.id;
     if (seenDecisions.has(id)) return false;
     seenDecisions.add(id);
     return true;
   });
+  // Show a decision only when the WORK/REST state changes (oldest -> newest), then newest first.
+  const decisionAt = (row) => Date.parse(row.tracking?.checked_at ?? row.received_at);
+  const decisions = (() => {
+    const changes = [];
+    for (const row of [...decisionRows].sort((a, b) => decisionAt(a) - decisionAt(b))) {
+      const label = row.tracking.action === "TRACK" ? "WORK" : "REST";
+      if (!changes.length || changes[changes.length - 1].label !== label) changes.push({ label, row });
+    }
+    return changes.map((change) => change.row).reverse();
+  })();
   const adc = liveLdr?.ldr_raw ?? reading?.ldr_raw;
   const spread = adc ? Math.max(...Object.values(adc)) - Math.min(...Object.values(adc)) : null;
   const motion = liveFresh ? liveLdr : reading;
@@ -441,7 +451,7 @@ export default function Dashboard() {
               <li key={row.id}>
                 <time dateTime={row.received_at}>{time.format(new Date(row.tracking?.checked_at ?? row.received_at))}</time>
                 <span className={`decision decision-${row.tracking.action.toLowerCase()}`}>{row.tracking.action === "TRACK" ? "WORK" : "REST"}</span>
-                <span>{row.tracking.reason}</span>
+                <span>{row.tracking.reason}{row.tracking.source ? ` · ${row.tracking.source === "llm" ? "Gemini" : "Rules"}` : ""}</span>
               </li>
             ))}
           </ul> : <p className="panel-note">No tracking decisions recorded yet.</p>}

@@ -15,3 +15,6 @@ system/backend/.manual-mode.json
 
 # Local TLS identity: private keys must never enter Git.
 .local-tls/
+
+# Local serial monitor logs
+logs/
