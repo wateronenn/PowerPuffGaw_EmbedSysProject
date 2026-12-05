@@ -14,6 +14,8 @@ constexpr uint32_t kReadMs = 1000;
 struct Reading { bool valid = false; uint32_t at = 0; int32_t millivolts = 0, microamps = 0, rawMicroamps = 0; };
 static QueueHandle_t readings = nullptr;
 static TwoWire bus(0);
+static volatile bool diagnosticRequested = true;
+inline void requestDiagnostic() { diagnosticRequested = true; }
 inline bool writeRegister(uint8_t reg, uint16_t value) {
   bus.beginTransmission(kAddress); bus.write(reg); bus.write(value >> 8); bus.write(value & 255);
   return bus.endTransmission() == 0;
@@ -85,7 +87,13 @@ inline void worker(void*) {
   bus.begin(kSda, kScl, 100000); bus.setTimeOut(15);
   bool configured = false;
   while (true) {
-    if (!configured) configured = writeRegister(0x00, 0x399F); // Continuous bus/shunt, 12 bit.
+    if (!configured) {
+      configured = writeRegister(0x00, 0x399F); // 32 V range, +/-320 mV PGA, 12-bit continuous bus/shunt.
+      uint16_t config = 0;
+      configured = configured && readRegister(0x00, config) && config == 0x399F;
+      if (configured) Serial.println("E8 DRIVER: own I2C register driver; config 0x399F verified; bus 4mV/bit, signed shunt 10uV/bit, R100=0.1ohm.");
+    }
+    if (diagnosticRequested) { diagnosticRequested = false; diagnose(); }
     Reading value;
     if (configured) { vTaskDelay(pdMS_TO_TICKS(5)); value = measure(); }
     if (!value.valid) { configured = false; value.at = millis(); }

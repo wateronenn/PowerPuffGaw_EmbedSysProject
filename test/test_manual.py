@@ -45,7 +45,7 @@ class ManualTests(unittest.IsolatedAsyncioTestCase):
   s,r=self.setup_state();owner=uuid4();await self.enable(r,owner)
   for i,d in enumerate(['UP','DOWN','LEFT','RIGHT','STOP'],1):
    result=await self.command(r,owner,d,i)
-   self.assertTrue(result['queued']);self.assertEqual(result['pulse_ms'],{'UP':150,'DOWN':50}.get(d,100))
+   self.assertTrue(result['queued']);self.assertEqual(result['pulse_ms'],{'UP':300,'DOWN':50}.get(d,100))
    self.assertEqual(main.manual_control_payload(s)['command']['direction'],d)
   with self.assertRaises(HTTPException):await self.command(r,uuid4(),'UP',9)
  async def test_stop_cannot_be_overwritten_by_older_request(self):

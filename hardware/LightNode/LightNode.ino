@@ -64,6 +64,7 @@ void setup() {
 }
 
 void loop() {
+  if (Serial.available() && Serial.read() == 'i') panelPower::requestDiagnostic();
   readAcknowledgements();
   const uint32_t now = millis();
   if (now - lastSample >= kSampleMs) {

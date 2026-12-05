@@ -10,7 +10,7 @@ from typing import Literal
 from uuid import UUID, uuid4
 
 import httpx
-from pydantic import BaseModel, ConfigDict, StrictBool, Field
+from pydantic import BaseModel, ConfigDict, StrictBool, Field, field_validator
 from dotenv import load_dotenv
 from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
@@ -26,6 +26,21 @@ GEMINI_INTERVAL_SECONDS = 15 * 60
 MANUAL_LEASE_SECONDS = 15
 MANUAL_COMMAND_SECONDS = 1.5
 MANUAL_STATE_PATH = Path(__file__).with_name(".manual-mode.json")
+
+
+class BackfillInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    reading: Telemetry
+    captured_at: datetime | None = None
+    captured_uptime_ms: int = Field(ge=0, le=0xFFFFFFFF)
+    gateway_boot_id: str = Field(min_length=1, max_length=64)
+
+    @field_validator("captured_at")
+    @classmethod
+    def timezone_required(cls, value):
+        if value is not None and value.utcoffset() is None:
+            raise ValueError("captured_at requires a timezone")
+        return value
 
 
 class ManualModeInput(BaseModel):
@@ -151,6 +166,26 @@ class SupabaseStore:
             json={"id": payload["event_id"], "device_id": payload["device_id"], "payload": payload},
         )
         return rows[0] if rows else None
+
+    async def append_archive(self, tracker_id, record):
+        # Same existing table, separate storage namespace: archives cannot make
+        # /latest look online, change AI state, or inflate daily live energy.
+        archive_id = tracker_id + ":archive"
+        payload = record.model_dump(mode="json")
+        payload.update(device_id=tracker_id, historical=True)
+        reading = payload["reading"]
+        rows = await self.call("POST", "solar_readings",
+            params={"on_conflict": "id"},
+            headers={"Prefer": "resolution=ignore-duplicates,return=representation"},
+            json={"id": reading["event_id"], "device_id": archive_id, "payload": payload})
+        existing = rows[0] if rows else await self.get_event(archive_id, reading["event_id"])
+        if not existing:
+            # The original live insert may have succeeded but its ACK was lost.
+            # A retry is acknowledged only if that same device already owns it.
+            existing = await self.get_event(tracker_id, reading["event_id"])
+        if not existing:
+            raise HTTPException(409, "Event ID belongs to another storage namespace.")
+        return existing
 
     async def get_event(self, device_id, event_id):
         rows = await self.call(
@@ -446,6 +481,33 @@ async def stream_ldr(request: Request):
     })
 
 
+@app.post("/solarMoving/backfill", status_code=201)
+async def backfill(request: Request, record: BackfillInput, x_device_key: str = Header(default="")):
+    """Archive only: no AI, motor permits, live freshness or report triggers."""
+    state = request.app.state
+    require_device(state, x_device_key)
+    if record.reading.device_id != state.tracker_id:
+        raise HTTPException(400, "Unknown device_id")
+    if record.captured_at and record.captured_at > utc_now():
+        raise HTTPException(400, "captured_at is in the future")
+    try:
+        await require_running(state)
+        await state.store.append_archive(state.tracker_id, record)
+    except httpx.HTTPError:
+        raise HTTPException(503, "Archive storage unavailable; retry with the same event_id.")
+    return {"stored": True, "event_id": str(record.reading.event_id), "historical": True}
+
+
+@app.get("/solarMoving/backfill")
+async def backfill_history(request: Request, limit: int = Query(default=20, ge=1, le=100)):
+    state = request.app.state
+    try:
+        rows = await state.store.history(state.tracker_id + ":archive", limit)
+    except httpx.HTTPError:
+        raise HTTPException(503, "Archive history unavailable")
+    return [{"id": row["id"], "received_at": row["received_at"], **row["payload"]} for row in rows]
+
+
 @app.post("/solarMoving", status_code=201)
 async def ingest(
     request: Request,
@@ -636,7 +698,7 @@ async def manual_command(request: Request, body: ManualCommandInput, x_operator_
         "id": str(uuid4()), "direction": body.direction,
         "expires": asyncio.get_running_loop().time() + MANUAL_COMMAND_SECONDS,
     }
-    return {"queued": True, "direction": body.direction, "pulse_ms": {"UP": 150, "DOWN": 50}.get(body.direction, 100)}
+    return {"queued": True, "direction": body.direction, "pulse_ms": {"UP": 300, "DOWN": 50}.get(body.direction, 100)}
 
 
 @app.get("/solarMoving/control")

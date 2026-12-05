@@ -1,3 +1,7 @@
+> Current E1/E2/E4/E5/E8 setup and demo: [engineering-depth.md](../docs/engineering-depth.md).
+> Gateway now requires verified HTTPS by default; G27-to-GND is a latched local
+> stop. UP is 300 ms. Use the linked setup in preference to older HTTP examples below.
+
 # Current angle policy: NO SOFTWARE ANGLE LIMITS
 
 Auto and Manual no longer block Tilt based on estimated angle. The old 70–130

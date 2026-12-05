@@ -12,3 +12,6 @@ __pycache__/
 .txt
 
 system/backend/.manual-mode.json
+
+# Local TLS identity: private keys must never enter Git.
+.local-tls/

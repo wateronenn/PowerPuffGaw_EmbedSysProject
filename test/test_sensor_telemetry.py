@@ -36,14 +36,17 @@ class SensorTelemetryTests(unittest.IsolatedAsyncioTestCase):
         status = describe(row, datetime.now(timezone.utc), main.load_settings())
         self.assertAlmostEqual(status["reading"]["panel_power_w"], 0.003025)
 
-    def test_no_reading_is_null_not_zero_and_nonfinite_is_rejected(self):
+    def test_missing_normalization_zero_and_invalid_values(self):
         t = self.telemetry(temperature_c=None, humidity_pct=None, ambient_light_lux=None,
                            panel_voltage_v=None, panel_current_ma=None, rain_detected=None)
         for key in ["temperature_c", "humidity_pct", "ambient_light_lux", "panel_voltage_v", "panel_current_ma", "rain_detected"]:
             self.assertIsNone(t.model_dump()[key])
         self.assertEqual(self.telemetry(ambient_light_lux=0, water_raw=0).ambient_light_lux, 0)
         self.assertFalse(self.telemetry().rain_detected)
-        for change in [dict(temperature_c=float("nan")), dict(panel_current_ma=float("inf")),
+        # Current SensorReadings intentionally maps missing DHT NaN to null.
+        self.assertIsNone(self.telemetry(temperature_c=float("nan")).temperature_c)
+        self.assertIsNone(self.telemetry(temperature_c="nan").temperature_c)
+        for change in [dict(temperature_c=float("inf")), dict(panel_current_ma=float("inf")),
                        dict(water_raw=4096), dict(humidity_pct=101), dict(sensor_age_ms={"ina219": -1}),
                        dict(sensor_status={"ina219": "pretend-connected"})]:
             with self.assertRaises(ValidationError): self.telemetry(**change)

@@ -5,6 +5,7 @@ import Link from "next/link";
 import { EnergyChart, Legend, LineChart, minuteOfDay, rainLegend } from "./charts";
 
 import ChartControls from "./chart-controls";
+import ArchivePanel from "./archive-panel";
 import { MAX_LIVE_POINTS, rangeFor, limitRange, liveChartPoint, mergeChartSamples } from "./chart-data";
 
 const API = (process.env.NEXT_PUBLIC_API_URL ?? "http://127.0.0.1:8000").replace(/\/$/, "");
@@ -309,6 +310,7 @@ export default function Dashboard() {
   const spread = adc ? Math.max(...Object.values(adc)) - Math.min(...Object.values(adc)) : null;
   const motion = liveFresh ? liveLdr : reading;
   const motionNotes = {
+    LOCAL_STOP: "Local stop latched on G27. Remove the stop wire and reset Gateway.",
     MANUAL_MOVING: "Manual movement requested.",
     MOVING: motion?.motor_driving ? "Following the brighter side." : "Following light; pausing briefly to read sensors.",
     BALANCED_HOLD: "Light balanced.",
@@ -415,6 +417,8 @@ export default function Dashboard() {
           <LineChart label="Today's ambient light in lux with wet periods shaded" rows={samples} range={visibleRange} onRange={changeRange} series={lightSeries} now={chartNow} unit="lx" />
         </section>
       </div>
+
+      <ArchivePanel api={API} />
 
       <section className="panel energy-chart">
         <div className="panel-heading">

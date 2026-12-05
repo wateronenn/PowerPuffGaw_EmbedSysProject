@@ -230,3 +230,7 @@ dialog input {
 .chart-tooltip strong { color:var(--text);font-weight:500; }
 .chart-no-data { position:absolute;top:45%;width:100%;text-align:center;color:var(--muted);font-size:.85rem;pointer-events:none; }
 @media(max-width:500px){.custom-range{display:grid;grid-template-columns:minmax(0,1fr);}.custom-range input{width:100%;}.range-buttons button{font-size:.8rem;padding:.5rem .65rem;}.chart-tooltip{left:3.3rem;max-width:calc(100% - 3.5rem);font-size:.7rem;}}
+
+.archive-list {list-style:none;padding:0;margin:.8rem 0 0;}
+.archive-list li {display:flex;flex-wrap:wrap;gap:.5rem 1.5rem;padding:.6rem 0;border-bottom:1px solid var(--divider);font-size:.85rem;}
+.archive-list time {color:var(--muted);min-width:11rem;}

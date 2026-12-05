@@ -70,7 +70,7 @@ inline void worker(void*) {
 }
 inline void begin() {
   updates = xQueueCreate(1, sizeof(Environment));
-  if (!updates || xTaskCreatePinnedToCore(worker, "weather-sensors", 4096, nullptr, 1, nullptr, 0) != pdPASS)
+  if (!updates || xTaskCreatePinnedToCore(worker, "weather-sensors", 4096, nullptr, 2, nullptr, 0) != pdPASS)
     Serial.println("SENSORS unavailable: sensor task could not start.");
 }
 inline Environment snapshot() {

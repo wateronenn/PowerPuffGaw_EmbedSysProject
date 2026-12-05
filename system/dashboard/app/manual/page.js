@@ -148,7 +148,7 @@ export default function ManualPage() {
     </header>
     <section className="panel manual-panel">
       <div className="panel-heading"><h2>Direction controls</h2><span className={`manual-state ${ready ? "ready" : ""}`}>{ready ? "Manual ready" : reconnecting ? "Reconnecting…" : "Paused"}</span></div>
-      <p className="panel-note">Each tap: Up 150 ms · Down 50 ms · Left/Right 100 ms. AI and LDR tracking are paused in Manual mode.</p>
+      <p className="panel-note">Each tap: Up 300 ms · Down 50 ms · Left/Right 100 ms. AI and LDR tracking are paused in Manual mode.</p>
       {error && <p className="manual-error" role="alert">{error}</p>}
       <p className="panel-note" role="status">{message}</p>
       {!ready && !reconnecting && <form className="manual-key-form" onSubmit={unlock}>

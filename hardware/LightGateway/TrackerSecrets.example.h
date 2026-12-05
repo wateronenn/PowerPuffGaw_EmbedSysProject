@@ -2,7 +2,7 @@
 
 constexpr char kWifiSsid[] = "your Wi-Fi name";
 constexpr char kWifiPassword[] = "your Wi-Fi password";
-constexpr char kTrackerApi[] = "http://10.201.212.2:8000";
+constexpr char kTrackerApi[] = "https://192.168.137.1:8443";
 constexpr char kTrackerId[] = "tracker-01";
 constexpr char kDeviceKey[] = "copy DEVICE_API_KEY from system/backend/.env";
 
@@ -15,3 +15,6 @@ constexpr char kTrackerRootCa[] = "";
 // #define TRACKER_WIFI_GATEWAY "192.168.137.1"
 // #define TRACKER_WIFI_SUBNET "255.255.255.0"
 // #define TRACKER_WIFI_DNS "192.168.137.1"
+
+// setup-local-tls.py embeds the PUBLIC trusted CA into your ignored settings.
+// For an intentionally insecure bench test only: #define TRACKER_ALLOW_INSECURE_HTTP 1

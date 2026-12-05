@@ -5,6 +5,14 @@
 
 // Board: ESP32 Dev Module (ESP-32F / original ESP32).
 constexpr uint8_t kRx = 16, kTx = 17;
+constexpr uint8_t kStopPin = 27; // INPUT_PULLUP: momentarily connect only to GND.
+TaskHandle_t controlTaskHandle = nullptr;
+void IRAM_ATTR stopInputIsr() {
+  BaseType_t wake = pdFALSE;
+  if (controlTaskHandle) vTaskNotifyGiveFromISR(controlTaskHandle, &wake);
+  if (wake) portYIELD_FROM_ISR();
+}
+void motorControlTask(void*);
 constexpr uint8_t kPanPin = 23, kTiltPin = 22;
 // Continuous rotation: microseconds control direction/speed, never position.
 constexpr int kPanStopUs = 1500, kTiltStopUs = 1500;
@@ -367,21 +375,46 @@ void setup() {
   Serial.println("PAN_US/TILT_US are pulse commands, NOT measured angles. No measured position or automatic homing.");
   Serial.println("NO_ANGLE_LIMIT: Auto and Manual use no software angle bounds. Tilt estimate is display-only. Pulse timeout, link checks and emergency stop remain active.");
   Serial.println("RAW everywhere: lower=brighter, higher=darker; BALANCED_HOLD when max-min <= 250.");
+  pinMode(kStopPin, INPUT_PULLUP);
   trackerSensors::begin();
   cloud::begin();
+  // E1: physical control outranks sensors (2) and network/storage (1).
+  if (xTaskCreatePinnedToCore(motorControlTask, "motor-control", 6144, nullptr,
+                              3, &controlTaskHandle, 1) != pdPASS) {
+    Serial.println("CONTROL_TASK_FAIL: motors stay neutral; reset required.");
+    return;
+  }
+  attachInterrupt(digitalPinToInterrupt(kStopPin), stopInputIsr, FALLING);
+  // A stop wire already connected at boot must inhibit motion as well.
+  if (digitalRead(kStopPin) == LOW) xTaskNotifyGive(controlTaskHandle);
+  Serial.println("E1 TASKS: motor-control P3/core1; weather P2/core0; cloud/live/manual/outbox P1/core0.");
+  Serial.println("E2 STOP: touch Gateway G27 to GND; latched until EN/reset with wire removed.");
+}
+
+void motorControlTask(void*) {
+  // E2: ISR only notifies; all PWM, logging and latching happen in this task.
+  for (;;) {
+    if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(2))) {
+      emergencyLatched = true;
+      automatic = approved = trackingStarted = false;
+      operatingMode = "LOCAL_STOP";
+      stopServos();
+      Serial.println("LOCAL_STOP G27: neutral PWM latched; remove wire and press EN to reset.");
+    }
+    receiveLight();
+    readCommands();
+    receiveControlState();
+    receiveCloudDecision();
+    const uint32_t now = millis();
+    if (!emergencyLatched) {
+      if (manualEnabled) controlManual(now);
+      else control(now);
+    } else stopServos();
+    if (now - lastLog >= kLogMs) { lastLog = now; report(now); }
+  }
 }
 
 void loop() {
-  receiveLight();
-  readCommands();
-  receiveControlState();
-  receiveCloudDecision();
-  const uint32_t now = millis();
-  if (manualEnabled) controlManual(now);
-  else control(now);
-  if (now - lastLog >= kLogMs) {
-    lastLog = now;
-    report(now);
-  }
-  delay(1);
+  // Arduino loop is idle. Motor state/PWM have one owner: motorControlTask.
+  delay(1000);
 }

@@ -8,6 +8,8 @@
 #include <esp_random.h>
 #include <time.h>
 #include "GatewaySensors.h"
+#include "Outbox.h"
+#include "ClockSync.h"
 
 #if __has_include("TrackerSecrets.h")
 #include "TrackerSecrets.h"
@@ -18,6 +20,11 @@ constexpr char kTrackerApi[] = "";
 constexpr char kTrackerId[] = "tracker-01";
 constexpr char kDeviceKey[] = "";
 constexpr char kTrackerRootCa[] = "";
+#endif
+
+// Plain HTTP is a deliberate bench-only opt-in, never an E5 configuration.
+#ifndef TRACKER_ALLOW_INSECURE_HTTP
+#define TRACKER_ALLOW_INSECURE_HTTP 0
 #endif
 
 namespace cloud {
@@ -164,7 +171,7 @@ inline void addSensors(JsonDocument& payload, const Sample& sample) {
   if (panel.boot == sample.boot) payload["sensor_age_ms"]["ina219"] = now - panel.at;
 }
 
-inline Decision upload(const String& base, const Sample& sample) {
+inline String telemetryBody(const Sample& sample) {
   char eventId[37];
   makeEventId(eventId);
   JsonDocument payload;
@@ -189,10 +196,38 @@ inline Decision upload(const String& base, const Sample& sample) {
   String body;
   serializeJson(payload, body);
 
+  return body;
+}
+
+static volatile bool archiveNeeded = true;
+static uint32_t gatewayBootId = esp_random();
+
+inline String archiveRecord(const String& body, const Sample& sample) {
+  JsonDocument record, reading;
+  if (deserializeJson(reading, body)) return String();
+  record["reading"] = reading;
+  record["captured_uptime_ms"] = sample.capturedAt;
+  record["gateway_boot_id"] = String(gatewayBootId, HEX);
+  const time_t epoch = time(nullptr);
+  if (epoch > 1700000000) {
+    char timestamp[25]; struct tm utc; gmtime_r(&epoch, &utc);
+    strftime(timestamp, sizeof(timestamp), "%Y-%m-%dT%H:%M:%SZ", &utc);
+    record["captured_at"] = timestamp;
+  } else record["captured_at"] = nullptr;
+  String encoded; serializeJson(record, encoded); return encoded;
+}
+
+inline Decision upload(const String& base, const Sample& sample) {
+  String body = telemetryBody(sample);
+  const String archived = archiveRecord(body, sample); // Freeze before HTTP can block.
+  JsonDocument sent; deserializeJson(sent, body);
+  const String eventId = sent["event_id"].as<String>();
   JsonDocument reply;
   const int status = request(base + "/solarMoving", &body, reply);
+  archiveNeeded = status != 201 || reply["stored"] != true || reply["event_id"].as<String>() != eventId;
   if (status == 423) return makeDecision(Action::EmergencyStop, sample);
-  if (status != 201 || reply["stored"] != true || reply["event_id"] != eventId) {
+  if (status != 201 || reply["stored"] != true || reply["event_id"].as<String>() != eventId) {
+    outbox::append(archived); // Keep this exact failed event, not only the next snapshot.
     Serial.printf("CLOUD_HOLD: upload failed (%d)\n", status);
     
     return makeDecision(Action::Hold, sample);
@@ -203,6 +238,34 @@ inline Decision upload(const String& base, const Sample& sample) {
                 reply["tracking"]["reason"] | (reply["reason"] | "No valid decision."));
   const char* id = reply["tracking"]["decision_id"] | "";
   return makeDecision(track && id[0] ? Action::Track : Action::Hold, sample, id);
+}
+
+// Capture snapshots even while Wi-Fi/HTTP is blocked; flash never runs in the
+// motor task. A queue entry is committed before it becomes eligible for replay.
+inline void archiveWorker(void*) {
+  uint32_t lastBoot = 0, lastSequence = 0;
+  for (;;) {
+    Sample sample;
+    if (archiveNeeded && xQueuePeek(samples, &sample, 0) == pdPASS
+        && millis() - sample.capturedAt < kMaxSampleAgeMs
+        && (sample.boot != lastBoot || sample.sequence != lastSequence)) {
+      const String encoded = archiveRecord(telemetryBody(sample), sample);
+      if (outbox::append(encoded)) { lastBoot = sample.boot; lastSequence = sample.sequence; }
+    }
+    vTaskDelay(pdMS_TO_TICKS(kUploadMs));
+  }
+}
+inline void replayArchive(const String& base) {
+  outbox::Item item;
+  if (!outbox::peek(item)) return;
+  JsonDocument record, reply;
+  if (deserializeJson(record, item.body)) { Serial.println("OUTBOX_CORRUPT: record retained; inspect filesystem."); return; }
+  const String eventId = record["reading"]["event_id"].as<String>();
+  const int status = request(base + "/solarMoving/backfill", &item.body, reply, 1500);
+  if (status == 201 && reply["stored"] == true && reply["event_id"].as<String>() == eventId)
+    outbox::acknowledge(item);
+  else Serial.printf("OUTBOX_RETRY HTTP=%d; retained same event_id\n", status);
+  // No archive response is ever published as a motor decision.
 }
 
 // Independent task: slow AI requests must not pause the live LDR channel.
@@ -242,7 +305,7 @@ inline void liveWorker(void*) {
       if (tls && (!kTrackerRootCa[0] || time(nullptr) < 1700000000)) {
         if (millis() - lastLog >= 5000) {
           lastLog = millis();
-          Serial.println("LDR_LIVE_FAIL: TLS certificate or network time unavailable");
+          Serial.println(!kTrackerRootCa[0] ? "LDR_LIVE_FAIL: trusted root CA missing" : "LDR_LIVE_FAIL: clock not synced; waiting for notebook clock on UDP9123");
         }
         continue;
       }
@@ -431,6 +494,8 @@ inline void startWifiAttempt() {
   WiFi.begin(kWifiSsid, kWifiPassword);
 }
 
+inline void configureClock(const String& base) { trackerClock::configure(base); }
+
 inline void worker(void*) {
   String base(kTrackerApi);
   while (base.endsWith("/")) base.remove(base.length() - 1);
@@ -448,16 +513,18 @@ inline void worker(void*) {
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
   startWifiAttempt();
-  if (base.startsWith("https://")) configTime(0, 0, "pool.ntp.org");
+  configureClock(base);
 
   Control control = Control::Unknown;
-  bool wasConnected = false;
+  bool wasConnected = false, clockAnnounced = false;
+  uint32_t lastClockAttempt = millis(), lastClockLog = 0;
   uint32_t lastWifiLog = millis(), wifiAttemptStarted = millis();
   uint32_t lastPoll = millis() - kPollMs, lastUpload = millis() - kUploadMs;
   while (true) {
     const uint32_t now = millis();
     if (WiFi.status() != WL_CONNECTED) {
       wasConnected = false;
+      archiveNeeded = true;
       if (now - lastWifiLog >= 5000) {
         lastWifiLog = now;
         Serial.printf("WIFI_WAIT status=%d; %s; retry after %lu s without IP\n",
@@ -477,10 +544,27 @@ inline void worker(void*) {
       wifiAttemptStarted = now;
       if (!wasConnected) {
         wasConnected = true;
+        configureClock(base); lastClockAttempt = millis();
         Serial.printf("WIFI_CONNECTED ip=%s rssi=%d backend=%s\n",
                       WiFi.localIP().toString().c_str(), WiFi.RSSI(), base.c_str());
         Serial.printf("WIFI_NETWORK gateway=%s mask=%s\n",
                       WiFi.gatewayIP().toString().c_str(), WiFi.subnetMask().toString().c_str());
+      }
+      trackerClock::poll();
+      if (base.startsWith("https://") && time(nullptr) < 1700000000) {
+        archiveNeeded = true;
+        publish(Action::Hold);
+        if (now - lastClockLog >= 5000) {
+          lastClockLog = now;
+          Serial.println("TIME_WAIT: HTTPS needs clock sync. Start notebook HTTPS/NTP service and allow Gateway UDP9123.");
+        }
+        if (now - lastClockAttempt >= 15000) { configureClock(base); lastClockAttempt = now; }
+        vTaskDelay(pdMS_TO_TICKS(100));
+        continue;
+      }
+      if (!clockAnnounced && time(nullptr) >= 1700000000) {
+        clockAnnounced = true;
+        Serial.printf("TIME_SYNCED unix=%lld; TLS certificate verification enabled\n", (long long)time(nullptr));
       }
       if (now - lastPoll >= kPollMs) {
         control = readControl(base);
@@ -506,6 +590,7 @@ inline void worker(void*) {
         publish(action, sample, decision.id);
       }
     }
+    if (WiFi.status() == WL_CONNECTED && control == Control::Running) replayArchive(base);
     vTaskDelay(pdMS_TO_TICKS(100));
   }
   publish(Action::EmergencyStop);
@@ -514,6 +599,11 @@ inline void worker(void*) {
 
 inline void begin() {
   const String api(kTrackerApi);
+  if (!api.startsWith("https://") && !TRACKER_ALLOW_INSECURE_HTTP) {
+    Serial.println("SECURITY_HOLD: HTTPS required; configure URL + trusted CA. Bench HTTP requires explicit TRACKER_ALLOW_INSECURE_HTTP=1.");
+    return;
+  }
+  Serial.println(api.startsWith("https://") ? "E5 TLS: certificate + hostname verification enabled; device-key authentication." : "INSECURE_HTTP: development only, E5 is not satisfied.");
   if (!kWifiSsid[0] || !kDeviceKey[0] || (!api.startsWith("http://") && !api.startsWith("https://"))
       || (api.startsWith("https://") && !kTrackerRootCa[0])) {
     Serial.println("CLOUD_HOLD: configure TrackerSecrets.h before enabling movement.");
@@ -527,14 +617,17 @@ inline void begin() {
     Serial.println("CLOUD_HOLD: failed to allocate network queues.");
     return;
   }
-  if (xTaskCreate(worker, "tracker-cloud", 8192, nullptr, 1, nullptr) != pdPASS) {
+  outbox::begin();
+  if (xTaskCreatePinnedToCore(archiveWorker, "offline-capture", 6144, nullptr, 1, nullptr, 0) != pdPASS)
+    Serial.println("OUTBOX_TASK_FAIL: offline capture unavailable.");
+  if (xTaskCreatePinnedToCore(worker, "tracker-cloud", 8192, nullptr, 1, nullptr, 0) != pdPASS) {
     Serial.println("CLOUD_HOLD: failed to start network task.");
     return;
   }
-  if (xTaskCreate(liveWorker, "ldr-live", 6144, nullptr, 1, nullptr) != pdPASS) {
+  if (xTaskCreatePinnedToCore(liveWorker, "ldr-live", 6144, nullptr, 1, nullptr, 0) != pdPASS) {
     Serial.println("LDR_LIVE_FAIL: failed to start live task.");
   }
-  if (xTaskCreate(controlWorker, "manual-control", 6144, nullptr, 1, nullptr) != pdPASS) {
+  if (xTaskCreatePinnedToCore(controlWorker, "manual-control", 6144, nullptr, 1, nullptr, 0) != pdPASS) {
     Serial.println("MANUAL_LINK_FAIL: failed to start control task.");
   }
 }
