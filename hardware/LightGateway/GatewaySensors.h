@@ -27,7 +27,9 @@ inline bool bhCommand(uint8_t command) {
 }
 inline void worker(void*) {
   bus.begin(kSda, kScl, 100000); bus.setTimeOut(15);
-  DHTesp dht; dht.setup(kDhtPin, DHTesp::DHT22);
+  // Blue 3-pin sensor module used here is DHT11, DATA remains GPIO19.
+  DHTesp dht; dht.setup(kDhtPin, DHTesp::DHT11);
+  Serial.println("DHT_CONFIG: DHT11 on GPIO19; 2200 ms between readings.");
   analogReadResolution(12); analogSetPinAttenuation(kWaterPin, ADC_11db);
   Environment value;
   bool lightReady = false; uint32_t lastDht = millis(), lastLog = 0;
@@ -59,8 +61,8 @@ inline void worker(void*) {
     xQueueOverwrite(updates, &value);
     if (now - lastLog >= 2200) {
       lastLog = now;
-      Serial.printf("SENSORS DHT19 T=%.1f C RH=%.1f %% | BH1750 DAT21 SCL18=%.1f lx | WATER34=%d %s (wet>=%d dry<=%d)\n",
-                    value.temperature, value.humidity, value.lux, value.waterRaw,
+      Serial.printf("SENSORS DHT11_G19 T=%.1f C RH=%.1f %% DHT_STATUS=%s | BH1750 DAT21 SCL18=%.1f lx | WATER34=%d %s (wet>=%d dry<=%d)\n",
+                    value.temperature, value.humidity, dht.getStatusString(), value.lux, value.waterRaw,
                     value.wet ? "WET" : "DRY", kWaterWetRaw, kWaterDryRaw);
     }
     vTaskDelay(pdMS_TO_TICKS(200)); // BH1750 needs >=180 ms after starting measurement.

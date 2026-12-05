@@ -14,7 +14,7 @@ const liveTime = new Intl.DateTimeFormat("en-GB", {
 });
 const date = new Intl.DateTimeFormat("en-GB", { timeZone: ICT });
 const numbers = new Intl.NumberFormat("en-GB", { maximumFractionDigits: 2 });
-const powerSeries = [{ key: "power_w", label: "Panel power", color: "#f79604" }];
+const powerSeries = [{ key: "power_mw", label: "Panel power", color: "#f79604" }];
 const climateSeries = [
   { key: "temperature_c", label: "Temperature", color: "#a9ccff" },
   { key: "humidity_pct", label: "Humidity", color: "#ff8383", secondary: true },
@@ -28,6 +28,11 @@ const sensors = [
 function format(value, unit, decimals) {
   if (value == null) return "—";
   return `${decimals == null ? numbers.format(value) : value.toFixed(decimals)} ${unit}`;
+}
+
+// API/storage use watts; convert only the Dashboard presentation to milliwatts.
+function toMilliwatts(watts) {
+  return watts == null ? null : watts * 1000;
 }
 
 async function read(path, signal) {
@@ -236,6 +241,7 @@ export default function Dashboard() {
   const wet = sensorReading?.rain_detected;
   const today = series?.energy?.at(-1);
   const samples = series?.samples ?? [];
+  const powerSamples = samples.map((row) => ({ ...row, power_mw: toMilliwatts(row.power_w) }));
   const energyDays = (series?.energy ?? []).filter((day) => day.wh != null);
   const averageEnergy = energyDays.length
     ? energyDays.reduce((total, day) => total + day.wh, 0) / energyDays.length : null;
@@ -306,11 +312,11 @@ export default function Dashboard() {
           <Metric label="Water sensor" value={wet == null ? "—" : wet ? "Wet" : "Dry"}
             note={sensorReading?.water_raw == null ? "Waiting for water ADC reading" : `Raw ${sensorReading.water_raw} ADC · wet ≥ ${sensorReading.water_wet_threshold_raw ?? "—"} / dry ≤ ${sensorReading.water_dry_threshold_raw ?? "—"}`}
             className={wet ? "metric-wet" : ""} />
-          <Metric label="Output power" value={format(panelPower, "W", 4)} />
+          <Metric label="Output power" value={format(toMilliwatts(panelPower), "mW", 3)} />
           <Metric label="Panel voltage" value={format(sensorReading?.panel_voltage_v, "V")} />
           <Metric label="Panel current" value={format(sensorReading?.panel_current_ma, "mA")} />
           <Metric label="Energy today" value={format(today?.wh, "Wh")} className="metric-energy"
-            note={series?.peak ? `Peak ${format(series.peak.power_w, "W")} at ${time.format(new Date(series.peak.at))}` : null} />
+            note={series?.peak ? `Peak ${format(toMilliwatts(series.peak.power_w), "mW")} at ${time.format(new Date(series.peak.at))}` : null} />
         </dl>
       </section>
 
@@ -320,7 +326,7 @@ export default function Dashboard() {
           <Legend items={[...powerSeries, rainLegend]} />
         </div>
         {chartError}
-        <LineChart label="Today's panel output power in watts with wet periods shaded" rows={samples} series={powerSeries} now={chartNow} unit="W" fill />
+        <LineChart label="Today's panel output power in milliwatts with wet periods shaded" rows={powerSamples} series={powerSeries} now={chartNow} unit="mW" fill />
       </section>
 
       <section className="panel">
@@ -397,7 +403,7 @@ export default function Dashboard() {
           </div>
           {sensorReading?.sensor_status && <div className="sensor-health" aria-label="Sensor readings status">
             {[["ina219", "INA219 · Node SDA21/SCL22"], ["bh1750", "BH1750 · Gateway DAT21/SCL18"],
-              ["dht22", "DHT22 · Gateway G19"], ["water", "Water · Gateway G34"]].map(([key, label]) => (
+              ["dht22", "DHT · Gateway G19"], ["water", "Water · Gateway G34"]].map(([key, label]) => (
               <p key={key}><strong>{label}</strong>: {sensorReading.sensor_status[key] === "ok" ? "Reading" : sensorReading.sensor_status[key] === "analog_input" ? "ADC reading · connection unverified" : sensorReading.sensor_status[key] === "stale" ? "Waiting for fresh data" : "Unavailable"}</p>
             ))}
             <p className="panel-note">Weather/power readings update independently of the 75 ms LDR stream. Water thresholds need dry/wet calibration.</p>

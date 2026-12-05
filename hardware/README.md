@@ -220,13 +220,44 @@ on the real assembly; compilation and mock tests do not prove wiring is correct.
 
 ## Hotspot IP recovery
 
-Gateway retries after 30 seconds without a usable IP and logs association/IP
-readiness separately. Current local `TrackerSecrets.h` defines static station
-IP `172.20.10.3`, router/DNS `172.20.10.1`, and mask `255.255.255.240` for the
-current khing hotspot. This reuses the ESP32 address previously assigned by
-DHCP and matches the scoped firewall rule. Backend remains `172.20.10.2:8000`.
+Current topology uses the notebook's Windows Mobile Hotspot, SSID Linnn(Pc).
+The notebook receives internet upstream from Linnn, but ESP32 connects to the
+PC hotspot on a different subnet. Current local configuration:
 
-Remove the four `TRACKER_WIFI_*` static-address definitions to return to DHCP.
-Recheck the subnet and address availability if the hotspot/network changes.
-The sample secrets file leaves this optional configuration commented out.
-An IP-ready log does not by itself prove TCP access or successful cloud upload.
+- Backend: http://192.168.137.1:8000 (PC hotspot interface)
+- ESP32 station: 192.168.137.10
+- Router and DNS: 192.168.137.1
+- Mask: 255.255.255.0
+- Existing firewall rule: only ESP32 .10 -> PC .1 TCP8000 in that subnet
+
+Do not use the upstream iPhone 172.20.10.x addresses for an ESP32 joined to
+Linnn(Pc). Four optional TRACKER_WIFI_* definitions in TrackerSecrets.h select
+static station addressing. Remove all four to return to automatic DHCP.
+Gateway retries after 30 seconds without IP and logs association/IP separately.
+An IP-ready log does not itself prove a successful TCP connection or upload.
+
+
+## Installed DHT model correction
+
+The user's actual sensor is the blue 3-pin DHT11 module. GatewaySensors.h now
+uses DHTesp::DHT11 on GPIO19, still at the existing 2200 ms read interval.
+Serial startup prints DHT_CONFIG and each sensor log includes DHT_STATUS.
+Dashboard uses the generic DHT label. The legacy API status key dht22 is retained
+for compatibility; it does not select the sensor protocol. Wire by the module's
+S/+/- labels: signal G19, power 3V3, ground GND. Header order varies by module.
+The earlier DHT22 circuit illustration reflects the proposed sensor, not this
+confirmed installed DHT11 module. Motor, LDR and networking behavior is unchanged.
+
+
+## INA219 preliminary current correction (2026-12-05)
+
+PanelPower.h adds kCurrentCorrectionMa = +2.33 mA to each valid raw current
+measurement, based on the user's zero-current test with VIN+ and VIN- shorted
+together at 3V3. Raw readings were about -2.2 to -2.5 mA. Serial logs include
+RAW_CURRENT and CORRECTION; current= is the corrected value sent in the existing
+P frame to Gateway, Dashboard and AI. The correction is applied once, on Node.
+Invalid/stale readings remain unavailable; negative corrected readings are
+retained. Voltage, shunt resistance, sampling, LDR, networking and motor control
+are unchanged. This is an offset correction, not verification of gain/accuracy.
+Recheck zero and a known load; do not infer output power accuracy from this test
+alone. Remove the zero-test jumpers before reconnecting the solar panel.
