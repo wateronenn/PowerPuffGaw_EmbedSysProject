@@ -1,0 +1,15 @@
+import assert from "node:assert/strict";
+import {rangeFor,limitRange,zoomRange,liveChartPoint,mergeChartSamples,bangkokDay,localInput,parseLocalInput} from "../system/dashboard/app/chart-data.js";
+assert.deepEqual(rangeFor({follow:true,duration:60000},120000),{start:60000,end:120000});
+assert.equal(limitRange(0,1).end-limitRange(0,1).start,10000);
+assert.equal(zoomRange({start:0,end:60000},.5).end-zoomRange({start:0,end:60000},.5).start,30000);
+const at="2026-12-05T01:02:03.123Z";
+assert.equal(parseLocalInput(localInput(Date.parse(at))),Math.floor(Date.parse(at)/1000)*1000);
+assert.equal(new Date(bangkokDay(Date.parse(at)).start).toISOString(),"2026-12-04T17:00:00.000Z");
+const point=liveChartPoint({received_at:at,panel_voltage_v:5,panel_current_ma:-2,ambient_light_lux:0});
+assert.equal(point.power_w,-.01);assert.equal(point.light_lux,0);assert.equal(point.temperature_c,null);
+assert.equal(liveChartPoint({received_at:"invalid"}),null);
+const row=ms=>({at:new Date(ms).toISOString(),power_w:ms});
+const merged=mergeChartSamples([row(0),row(1000),row(5000),row(10000)],[row(900),row(1100),row(9000)]);
+assert.deepEqual(merged.map(r=>Date.parse(r.at)),[0,900,1100,5000,9000,10000]);
+console.log("PASS: time ranges, zoom bounds, Bangkok dates, raw live values, signed/null power and saved/live gap merging");

@@ -9,7 +9,7 @@ let lastMove=0,lastReceived=1000,lastTiltEstimate=1000,trackingStartedAt=0,lastD
 let horizontalCommand='HOLD',verticalCommand='HOLD',operatingMode='WAIT_NODE',diffH=1000,diffV=0,averageRaw=1000,spreadRaw=2000;
 let approval={},sample={boot:1},connected=true,pending=[],manualEnabled=false;
 const cloud={Action:{Track:1,Hold:0,EmergencyStop:2},kWorkStateMaxAgeMs:15000},WiFi={status:()=>connected?1:0},WL_CONNECTED=1;
-const kTolerance=80,kHoldSpreadRaw=250,kDarkRawThreshold=3945,kPanStopUs=1500,kTiltStopUs=1500,kPanDriveUs=200,kTiltDriveUs=200,kPanDirection=1,kTiltDirection=1,kBurstMs=100,kRestMs=400,kTrackingMaxMs=30000,kTiltMinDeg=70,kTiltMaxDeg=130,kTiltEstimatedDegPerSec=180,kTiltUpBurstMs=150,kTiltDownBurstMs=50;
+const kTolerance=80,kHoldSpreadRaw=250,kDarkRawThreshold=3945,kPanStopUs=1500,kTiltStopUs=1500,kPanDriveUs=200,kTiltDriveUs=200,kPanDirection=1,kTiltDirection=1,kBurstMs=100,kRestMs=400,kTrackingMaxMs=30000,kTiltMinDeg=70,kTiltMaxDeg=130,kTiltEstimatedDegPerSec=180,kTiltUpBurstMs=300,kTiltDownBurstMs=50;
 const pulses=[],panServo={writeMicroseconds:x=>pulses.push(['pan',x])},tiltServo={writeMicroseconds:x=>pulses.push(['tilt',x])};
 const Serial={println:()=>{}},printAction=()=>{},strcmp=(a,b)=>a===b?0:1,constrain=(x,a,b)=>Math.min(b,Math.max(a,x)),abs=Math.abs,millis=()=>now;
 const fresh=t=>haveSample && t-lastReceived<800,direction=x=>x>kTolerance?1:x < -kTolerance?-1:0,nextDecision=()=>pending.shift();
@@ -44,9 +44,9 @@ assert.equal(operatingMode,'TRACK_TIMEOUT_HOLD');assert.equal(approved,true);ass
 grant('t');tick();assert.equal(driving,false,'cached heartbeat cannot bypass timeout');
 grant('new-check');tick(400);assert.equal(driving,true,'new AI check can clear movement timeout');
 reset();grant('n');diffH=diffV=0;tick();assert.equal(operatingMode,'NO_DIRECTION_HOLD');assert.equal(approved,true);diffH=500;tick(400);assert.equal(driving,true);
-reset();grant('v');diffH=0;diffV=1000;estimatedTiltDeg=220;tick();assert.equal(tilt,1700,'Auto UP is not blocked above old ceiling');tick(150);assert(estimatedTiltDeg>220,'estimate is not clamped');tick(400);assert.equal(tilt,1700,'Auto continues UP above 180');
+reset();grant('v');diffH=0;diffV=1000;estimatedTiltDeg=220;tick();assert.equal(tilt,1700,'Auto UP is not blocked above old ceiling');tick(300);assert(estimatedTiltDeg>220,'estimate is not clamped');tick(400);assert.equal(tilt,1700,'Auto continues UP above 180');
 reset();grant('negative');diffH=0;diffV=-1000;estimatedTiltDeg=-20;tick();assert.equal(tilt,1300,'Auto DOWN is not blocked below old minimum');
-for(const [v,duration] of [[1000,150],[-1000,50]]){
+for(const [v,duration] of [[1000,300],[-1000,50]]){
  reset();grant('timing');diffH=1000;diffV=v;tick();
  tick(duration-1);assert.notEqual(tilt,1500,'tilt must drive until its directional duration');
  tick(1);assert.equal(tilt,1500,'tilt must stop at its directional duration');

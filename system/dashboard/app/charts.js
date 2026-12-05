@@ -1,8 +1,8 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState, memo } from "react";
 
-const number = new Intl.NumberFormat("en-GB", { maximumFractionDigits: 2, notation: "compact" });
+const number = new Intl.NumberFormat("en-GB", { maximumSignificantDigits: 3, notation: "compact" });
 const clock = new Intl.DateTimeFormat("en-GB", {
   timeZone: "Asia/Bangkok", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
 });
@@ -12,7 +12,7 @@ export function minuteOfDay(date) {
   return hour * 60 + minute;
 }
 
-function Canvas({ label, draw }) {
+function Canvas({ label, draw, ...events }) {
   const ref = useRef(null);
 
   useEffect(() => {
@@ -34,7 +34,7 @@ function Canvas({ label, draw }) {
     return () => observer.disconnect();
   }, [draw]);
 
-  return <canvas ref={ref} role="img" aria-label={label} />;
+  return <canvas ref={ref} role="img" aria-label={label} {...events} />;
 }
 
 function scale(values) {
@@ -94,9 +94,9 @@ function drawSeries(ctx, samples, item, x, y, fillBaseline) {
 
   let previous = null;
   for (const row of samples) {
-    if (row[item.key] == null || (previous !== null && row.minute - previous > 5)) render();
-    if (row[item.key] != null) segment.push([x(row.minute), y(row[item.key])]);
-    previous = row.minute;
+    if (row[item.key] == null || (row.gap_before === true || (row.gap_before !== false && previous !== null && row.timestamp - previous > 120000))) render();
+    if (row[item.key] != null) segment.push([x(row.timestamp), y(row[item.key])]);
+    previous = row.timestamp;
   }
   render();
 }
@@ -109,64 +109,83 @@ export function Legend({ items }) {
 
 export const rainLegend = { label: "Rain (wet)", color: "#344960", block: true };
 
-export function LineChart({ label, rows, series, now, unit, secondaryUnit, fill = false }) {
-  const samples = rows.map((row) => ({ ...row, minute: minuteOfDay(row.at) }));
-  const hasData = samples.some((row) => series.some(({ key }) => Number.isFinite(row[key])));
-  if (!hasData) return <p className="chart-empty">No readings available for today.</p>;
+const detailedClock = new Intl.DateTimeFormat("en-GB", {timeZone:"Asia/Bangkok", hour:"2-digit",minute:"2-digit",second:"2-digit",hourCycle:"h23"});
+const shortDate = new Intl.DateTimeFormat("en-GB", {timeZone:"Asia/Bangkok", day:"2-digit", month:"short"});
 
-  return <Canvas label={label} draw={(ctx, width, height) => {
-    const top = 30;
-    const bottom = height - 30;
-    const left = 44;
-    const right = width - (secondaryUnit ? 43 : 12);
-    const start = Math.min(360, Math.floor(samples[0].minute / 60) * 60);
-    const end = Math.min(1440, Math.max(1260, samples.at(-1).minute + 5));
-    const x = (minute) => left + (minute - start) * (right - left) / (end - start);
-    const bounds = scale(samples.map((row) => row[series[0].key]).filter(Number.isFinite));
-    const y = (value) => bottom - (value - bounds.min) * (bottom - top) / (bounds.max - bounds.min);
-    const yPercent = (value) => bottom - value * (bottom - top) / 100;
-    const nowMinute = now ? minuteOfDay(now) : null;
-
-    ctx.font = "11px system-ui";
-    for (const row of samples) {
-      if (row.wet !== true) continue;
-      const until = Math.min(end, row.minute + 5, nowMinute ?? end);
-      ctx.fillStyle = "#344960a8";
-      ctx.fillRect(x(row.minute), top, Math.max(0, x(until) - x(row.minute)), bottom - top);
-    }
-    for (const tick of bounds.ticks) {
-      stroke(ctx, left, y(tick), right, y(tick), "#48423c");
-      chartText(ctx, number.format(tick), left - 10, y(tick) + 4, "right");
-    }
-    chartText(ctx, unit, left - 10, 14, "right");
-    if (secondaryUnit) {
-      for (const percent of [0, 25, 50, 75, 100]) {
-        chartText(ctx, `${percent}%`, right + 6, yPercent(percent) + 4);
+export const LineChart = memo(function LineChart({ label, rows, series, now, unit, secondaryUnit, fill = false, range, onRange }) {
+  const [hover, setHover] = useState(null);
+  const drag = useRef(null);
+  const plotRef = useRef(null);
+  const samples = rows.map(row=>({...row,timestamp:Date.parse(row.at)})).filter(row=>row.timestamp>=range.start && row.timestamp<=range.end);
+  const hasData = samples.some(row=>series.some(({key})=>Number.isFinite(row[key])));
+  const left=52;
+  function position(event) {
+    const box=event.currentTarget.getBoundingClientRect();
+    return Math.min(1, Math.max(0, (event.clientX-box.left-left)/(box.width-left-(secondaryUnit?43:12))));
+  }
+  const nearest = hover===null || !samples.length ? null : samples.reduce((best,row)=>Math.abs(row.timestamp-hover)<Math.abs(best.timestamp-hover)?row:best);
+  // Install a non-passive wheel listener so Ctrl+scroll zooms the time axis,
+  // rather than the entire browser page. Normal scrolling remains available.
+  useEffect(()=>{
+    const element=plotRef.current;
+    const wheel=event=>{
+      if (!event.ctrlKey) return;
+      event.preventDefault();
+      const box=element.getBoundingClientRect();
+      const anchor=Math.min(1,Math.max(0,(event.clientX-box.left-left)/(box.width-left-(secondaryUnit?43:12))));
+      const span=Math.min(86400000,Math.max(10000,(range.end-range.start)*Math.exp(event.deltaY*0.003)));
+      const at=range.start+(range.end-range.start)*anchor;
+      onRange({start:at-span*anchor,end:at+span*(1-anchor)});
+    };
+    element.addEventListener("wheel",wheel,{passive:false});
+    return ()=>element.removeEventListener("wheel",wheel);
+  },[range.start,range.end,onRange,secondaryUnit]);
+  return <div className="interactive-chart" ref={plotRef}>
+    {!hasData && <p className="chart-no-data">No readings in this time range.</p>}
+    <Canvas label={label} onPointerDown={event=>{
+      if (event.button!==0) return;
+      drag.current={x:event.clientX,range}; event.currentTarget.setPointerCapture(event.pointerId);
+      setHover(range.start+position(event)*(range.end-range.start));
+    }} onPointerMove={event=>{
+      if (drag.current) {
+        const box=event.currentTarget.getBoundingClientRect();
+        const shift=(event.clientX-drag.current.x)*(drag.current.range.end-drag.current.range.start)/(box.width-left-(secondaryUnit?43:12));
+        onRange({start:drag.current.range.start-shift,end:drag.current.range.end-shift});
+      } else setHover(range.start+position(event)*(range.end-range.start));
+    }} onPointerUp={event=>{drag.current=null;if(event.currentTarget.hasPointerCapture(event.pointerId))event.currentTarget.releasePointerCapture(event.pointerId);}}
+    onPointerCancel={()=>{drag.current=null;}} onPointerLeave={()=>{if(!drag.current)setHover(null);}}
+    draw={(ctx,width,height)=>{
+      const top=30,bottom=height-38,right=width-(secondaryUnit?43:12);
+      const x=at=>left+(at-range.start)*(right-left)/(range.end-range.start);
+      const bounds=scale(samples.flatMap(row=>series.filter(item=>!item.secondary).map(item=>row[item.key])).filter(Number.isFinite));
+      const y=value=>bottom-(value-bounds.min)*(bottom-top)/(bounds.max-bounds.min);
+      const yPercent=value=>bottom-value*(bottom-top)/100;
+      ctx.font="11px system-ui";
+      for(let i=0;i<samples.length;i++) {
+        const row=samples[i];if(row.wet!==true)continue;
+        const until=Math.min(range.end,samples[i+1]?.timestamp??row.timestamp+1000,row.timestamp+120000);
+        ctx.fillStyle="#344960a8";ctx.fillRect(x(row.timestamp),top,Math.max(0,x(until)-x(row.timestamp)),bottom-top);
       }
-    }
-    const step = width < 450 ? 360 : 180;
-    for (let minute = Math.ceil(start / step) * step; minute <= end; minute += step) {
-      const tick = `${String(minute / 60).padStart(2, "0")}:00`;
-      chartText(ctx, tick, Math.max(left, Math.min(right - 6, x(minute))), height - 6, "center");
-    }
-    ctx.save();
-    ctx.beginPath();
-    ctx.rect(left - 3, top - 3, right - left + 6, bottom - top + 6);
-    ctx.clip();
-    for (const item of series) {
-      const seriesY = item.secondary ? yPercent : y;
-      drawSeries(ctx, samples, item, x, seriesY, fill ? seriesY(0) : null);
-    }
-    ctx.restore();
-    if (nowMinute !== null && nowMinute >= start && nowMinute <= end) {
-      ctx.lineWidth = 1;
-      ctx.setLineDash([3, 4]);
-      stroke(ctx, x(nowMinute), top - 6, x(nowMinute), bottom, "#ddd0c1");
-      ctx.setLineDash([]);
-      chartText(ctx, "now", x(nowMinute), 14, "center", "#fff4e8");
-    }
-  }} />;
-}
+      for(const tick of bounds.ticks){stroke(ctx,left,y(tick),right,y(tick),"#48423c");chartText(ctx,number.format(tick),left-8,y(tick)+4,"right");}
+      chartText(ctx,unit,left-8,14,"right");
+      if(secondaryUnit) for(const percent of [0,25,50,75,100])chartText(ctx,`${percent}%`,right+6,yPercent(percent)+4);
+      const desired=(range.end-range.start)/Math.max(2,Math.floor((right-left)/90));
+      const steps=[1000,2000,5000,10000,15000,30000,60000,120000,300000,600000,900000,1800000,3600000,7200000,10800000,21600000];
+      const step=steps.find(value=>value>=desired)??21600000;
+      for(let at=Math.ceil(range.start/step)*step;at<=range.end;at+=step){
+        const text=step<60000?detailedClock.format(at):clock.format(at);
+        chartText(ctx,text,Math.max(left+18,Math.min(right-18,x(at))),height-17,"center");
+      }
+      ctx.save();ctx.beginPath();ctx.rect(left,top,right-left,bottom-top);ctx.clip();
+      for(const item of series){const seriesY=item.secondary?yPercent:y;drawSeries(ctx,samples,item,x,seriesY,fill?seriesY(0):null);}
+      if(nearest){ctx.setLineDash([3,3]);stroke(ctx,x(nearest.timestamp),top,x(nearest.timestamp),bottom,"#fff4e8");ctx.setLineDash([]);}
+      ctx.restore();
+      const nowAt=now?new Date(now).getTime():null;
+      if(nowAt!==null&&nowAt>=range.start&&nowAt<=range.end){ctx.lineWidth=1;ctx.setLineDash([3,4]);stroke(ctx,x(nowAt),top-6,x(nowAt),bottom,"#ddd0c1");ctx.setLineDash([]);}
+    }}/>
+    {nearest && <div className="chart-tooltip" role="status"><strong>{shortDate.format(nearest.timestamp)} {detailedClock.format(nearest.timestamp)}.{String(nearest.timestamp%1000).padStart(3,"0")} ICT</strong>{series.map(item=><span key={item.key} style={{color:item.color}}>{item.label}: {nearest[item.key]==null?"Unavailable":`${new Intl.NumberFormat("en-GB",{maximumFractionDigits:3}).format(nearest[item.key])} ${item.secondary?"% RH":unit}`}</span>)}</div>}
+  </div>;
+});
 
 const weekday = new Intl.DateTimeFormat("en-GB", { timeZone: "UTC", weekday: "short" });
 

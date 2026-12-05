@@ -17,6 +17,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 
 from decision import DEFAULT_MODEL, decide, hold, log_decision
+from chart_data import MAX_RAW_ROWS, chart_sample, select_chart_points
 from status import THAILAND, LiveLdr, Telemetry, classify, describe
 
 load_dotenv(Path(__file__).with_name(".env"))
@@ -177,6 +178,24 @@ class SupabaseStore:
                 "limit": str(limit),
             },
         )
+
+    async def chart_window(self, device_id, start, end):
+        rows = []
+        # Select only chart fields, not full payloads or AI decisions. PostgREST
+        # may cap a response at 1000 rows, so page until the fixed range is read.
+        while len(rows) <= MAX_RAW_ROWS:
+            size = min(1000, MAX_RAW_ROWS + 1 - len(rows))
+            page = await self.call("GET", "solar_readings", params={
+                "select": "received_at,panel_voltage_v:payload->panel_voltage_v,panel_current_ma:payload->panel_current_ma,temperature_c:payload->temperature_c,humidity_pct:payload->humidity_pct,ambient_light_lux:payload->ambient_light_lux,rain_detected:payload->rain_detected",
+                "device_id": f"eq.{device_id}",
+                "and": f"(received_at.gte.{start.isoformat()},received_at.lte.{end.isoformat()})",
+                "order": "received_at.desc,id.desc", "limit": str(size), "offset": str(len(rows)),
+            })
+            rows.extend(page)
+            if len(page) < size:
+                break
+        truncated = len(rows) > MAX_RAW_ROWS
+        return [chart_sample(row) for row in reversed(rows[:MAX_RAW_ROWS])], truncated
 
     async def report_state(self, device_id):
         rows = await self.call(
@@ -637,6 +656,37 @@ async def control(request: Request, response: Response, x_device_key: str = Head
         state.last_manual_poll = asyncio.get_running_loop().time()
     response.headers["Cache-Control"] = "no-store"
     return {"stopped": bool(stamp), "stopped_at": stamp, "manual": manual_control_payload(state)}
+
+
+@app.get("/solarMoving/chart-data")
+async def chart_data(request: Request, response: Response, start: datetime, end: datetime,
+                     max_points: int = Query(default=3000, ge=100, le=8000)):
+    if start.utcoffset() is None or end.utcoffset() is None:
+        raise HTTPException(400, "Chart times must include a timezone.")
+    start, end = start.astimezone(timezone.utc), end.astimezone(timezone.utc)
+    if not 0 < (end - start).total_seconds() <= 86400:
+        raise HTTPException(400, "Choose a chart range longer than zero and no longer than 24 hours.")
+    state = request.app.state
+    cache = getattr(state, "chart_cache", None)
+    if cache is None:
+        cache = state.chart_cache = {}
+    key = (start.isoformat(), end.isoformat(), max_points)
+    now = asyncio.get_running_loop().time()
+    cached = cache.get(key)
+    response.headers["Cache-Control"] = "no-store"
+    if cached and now - cached[0] < 10:
+        return cached[1]
+    try:
+        samples, truncated = await asyncio.wait_for(state.store.chart_window(state.tracker_id, start, end), timeout=20)
+    except (httpx.HTTPError, asyncio.TimeoutError):
+        raise HTTPException(503, "Detailed chart history unavailable. Live readings can continue.")
+    result = {"samples": select_chart_points(samples, max_points), "raw_count": len(samples),
+              "sampled": len(samples) > max_points, "truncated": truncated,
+              "start": start.isoformat(), "end": end.isoformat()}
+    if len(cache) >= 8:
+        cache.pop(next(iter(cache)))
+    cache[key] = (asyncio.get_running_loop().time(), result)
+    return result
 
 
 @app.get("/solarMoving/dashboard-series")

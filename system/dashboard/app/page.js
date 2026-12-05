@@ -1,8 +1,11 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useCallback, useMemo } from "react";
 import Link from "next/link";
 import { EnergyChart, Legend, LineChart, minuteOfDay, rainLegend } from "./charts";
+
+import ChartControls from "./chart-controls";
+import { MAX_LIVE_POINTS, rangeFor, limitRange, liveChartPoint, mergeChartSamples } from "./chart-data";
 
 const API = (process.env.NEXT_PUBLIC_API_URL ?? "http://127.0.0.1:8000").replace(/\/$/, "");
 const ICT = "Asia/Bangkok";
@@ -172,6 +175,48 @@ export default function Dashboard() {
   const [liveLdr, setLiveLdr] = useState(null);
   const [liveFresh, setLiveFresh] = useState(false);
 
+  const [chartView, setChartView] = useState({follow:true,duration:900000});
+  const [chartClock, setChartClock] = useState(null);
+  const [chartHistory, setChartHistory] = useState([]);
+  const [chartMeta, setChartMeta] = useState(null);
+  const [chartLoading, setChartLoading] = useState(true);
+  const [chartFailed, setChartFailed] = useState(false);
+  const [livePoints, setLivePoints] = useState([]);
+  const liveBuffer = useRef([]);
+  const chartViewRef = useRef(chartView);
+  chartViewRef.current = chartView;
+  const changeRange = useCallback(range=>setChartView({follow:false,...limitRange(range.start,range.end)}),[]);
+  const visibleRange = useMemo(()=>rangeFor(chartView,chartClock??0),[chartView,chartClock]);
+
+  useEffect(()=>{
+    setChartClock(Date.now());
+    let changed = -1;
+    const timer=setInterval(()=>{
+      if(chartViewRef.current.follow)setChartClock(Date.now());
+      const latest=liveBuffer.current.at(-1)?.at;
+      if(latest!==changed){changed=latest;setLivePoints([...liveBuffer.current]);}
+    },250);
+    return ()=>clearInterval(timer);
+  },[]);
+
+  useEffect(()=>{
+    const controller=new AbortController();let timer;
+    async function refresh(){
+      const range=rangeFor(chartView,Date.now());
+      const query=new URLSearchParams({start:new Date(range.start).toISOString(),end:new Date(range.end).toISOString(),max_points:"5000"});
+      setChartLoading(true);
+      try {
+        const result=await read(`chart-data?${query}`,controller.signal);
+        if(controller.signal.aborted)return;
+        setChartHistory(result.samples??[]);setChartMeta(result);setChartFailed(false);
+      } catch {if(!controller.signal.aborted)setChartFailed(true);}
+      finally {if(!controller.signal.aborted){setChartLoading(false);timer=setTimeout(refresh,60000);}}
+    }
+    // Debounce dragging/wheel gestures; live drawing does not trigger DB requests.
+    const debounce=setTimeout(refresh,300);
+    return ()=>{controller.abort();clearTimeout(timer);clearTimeout(debounce);};
+  },[chartView]);
+
   useEffect(() => {
     setNow(new Date());
     const clock = setInterval(() => setNow(new Date()), 15000);
@@ -219,6 +264,12 @@ export default function Dashboard() {
         const frame = JSON.parse(event.data);
         const raw = frame.ldr_raw;
         if (!raw || !sensors.every(([key]) => Number.isInteger(raw[key]) && raw[key] >= 0 && raw[key] <= 4095)) return;
+        const point=liveChartPoint(frame);
+        if(point){
+          const buffer=liveBuffer.current;
+          if(buffer.at(-1)?.at!==point.at)buffer.push(point);
+          if(buffer.length>MAX_LIVE_POINTS)buffer.splice(0,buffer.length-MAX_LIVE_POINTS);
+        }
         setLiveLdr(frame);
         setLiveFresh(true);
         clearTimeout(staleTimer);
@@ -232,7 +283,7 @@ export default function Dashboard() {
   const reading = status?.reading;
   const tracking = status?.tracking;
   const simulatedTime = failed ? null : status?.simulated_time;
-  const chartNow = simulatedTime ? null : now;
+  const chartNow = simulatedTime ? null : chartClock;
   const stopped = Boolean(confirmedStop);
   const manualActive = Boolean(status?.manual?.enabled);
   const sensorReading = liveFresh && liveLdr?.sensor_status ? liveLdr : reading;
@@ -240,8 +291,9 @@ export default function Dashboard() {
     ? null : sensorReading.panel_voltage_v * sensorReading.panel_current_ma / 1000;
   const wet = sensorReading?.rain_detected;
   const today = series?.energy?.at(-1);
-  const samples = series?.samples ?? [];
-  const powerSamples = samples.map((row) => ({ ...row, power_mw: toMilliwatts(row.power_w) }));
+  const mergedSamples = useMemo(()=>mergeChartSamples(chartHistory,livePoints),[chartHistory,livePoints]);
+  const samples = useMemo(()=>mergedSamples.filter(row=>{const at=Date.parse(row.at);return at>=visibleRange.start&&at<=visibleRange.end;}),[mergedSamples,visibleRange]);
+  const powerSamples = useMemo(()=>samples.map((row) => ({ ...row, power_mw: toMilliwatts(row.power_w) })),[samples]);
   const energyDays = (series?.energy ?? []).filter((day) => day.wh != null);
   const averageEnergy = energyDays.length
     ? energyDays.reduce((total, day) => total + day.wh, 0) / energyDays.length : null;
@@ -320,13 +372,15 @@ export default function Dashboard() {
         </dl>
       </section>
 
+      {chartClock!==null && <ChartControls view={chartView} range={visibleRange} onView={setChartView} onRange={changeRange} loading={chartLoading} failed={chartFailed} meta={chartMeta} count={samples.length} live={liveFresh} />}
+
       <section className="panel power-chart">
         <div className="panel-heading">
-          <h2>Output power today</h2>
+          <h2>Output power</h2>
           <Legend items={[...powerSeries, rainLegend]} />
         </div>
         {chartError}
-        <LineChart label="Today's panel output power in milliwatts with wet periods shaded" rows={powerSamples} series={powerSeries} now={chartNow} unit="mW" fill />
+        <LineChart label="Today's panel output power in milliwatts with wet periods shaded" rows={powerSamples} range={visibleRange} onRange={changeRange} series={powerSeries} now={chartNow} unit="mW" fill />
       </section>
 
       <section className="panel">
@@ -352,13 +406,13 @@ export default function Dashboard() {
         <section className="panel compact-chart">
           <h2>Temperature &amp; humidity</h2>
           <p className="accent summary">{format(sensorReading?.temperature_c, "°C")} · {format(sensorReading?.humidity_pct, "% RH")}{wet != null && ` · Rain ${wet ? "wet" : "dry"}`}</p>
-          <LineChart label="Today's temperature and relative humidity with wet periods shaded" rows={samples} series={climateSeries} now={chartNow} unit="°C" secondaryUnit />
+          <LineChart label="Today's temperature and relative humidity with wet periods shaded" rows={samples} range={visibleRange} onRange={changeRange} series={climateSeries} now={chartNow} unit="°C" secondaryUnit />
           <Legend items={[...climateSeries, rainLegend]} />
         </section>
         <section className="panel compact-chart">
           <h2>Ambient light (BH1750)</h2>
           <p className="accent summary">{format(sensorReading?.ambient_light_lux, "lx")}</p>
-          <LineChart label="Today's ambient light in lux with wet periods shaded" rows={samples} series={lightSeries} now={chartNow} unit="lx" />
+          <LineChart label="Today's ambient light in lux with wet periods shaded" rows={samples} range={visibleRange} onRange={changeRange} series={lightSeries} now={chartNow} unit="lx" />
         </section>
       </div>
 

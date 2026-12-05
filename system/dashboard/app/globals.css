@@ -214,3 +214,19 @@ dialog input {
 .direction-up { grid-area: 1 / 2; } .direction-left { grid-area: 2 / 1; } .direction-stop { grid-area: 2 / 2; color: var(--red) !important; border-color: var(--red) !important; } .direction-right { grid-area: 2 / 3; } .direction-down { grid-area: 3 / 2; }
 .manual-readouts { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 1rem; }
 .manual-readouts dt { color: var(--muted); font-size: .85rem; } .manual-readouts dd { margin-top: .4rem; font-size: 1.3rem; font-weight: 700; }
+
+/* Shared time navigation for all sensor time-series charts. */
+.chart-controls { display:grid; gap:.7rem; }
+.range-state { color:var(--jack-o); font-size:.85rem; }
+.range-buttons { display:flex; flex-wrap:wrap; gap:.5rem; }
+.chart-controls button { background:var(--inset);color:var(--text);border:1px solid var(--hickory-cliff);border-radius:.55rem;padding:.55rem .8rem; }
+.chart-controls button:hover, .chart-controls button[aria-pressed="true"] { border-color:var(--jack-o);color:var(--jack-o); }
+.custom-range { display:flex;flex-wrap:wrap;align-items:end;gap:.6rem; }
+.custom-range label { display:grid;gap:.3rem;font-size:.8rem;color:var(--muted);min-width:0; }
+.custom-range input { min-width:0;max-width:100%;background:var(--inset);border:1px solid var(--hickory-cliff);border-radius:.5rem;padding:.5rem;color:var(--text);color-scheme:dark; }
+.interactive-chart { position:relative;min-width:0; }
+.interactive-chart canvas { cursor:crosshair;touch-action:pan-y; }
+.chart-tooltip { position:absolute;left:4rem;top:2rem;pointer-events:none;max-width:calc(100% - 5rem);display:grid;gap:.3rem;padding:.65rem .8rem;border:1px solid var(--hickory-cliff);border-radius:.65rem;background:#171615ee;font-size:.78rem;box-shadow:0 4px 14px #0005; }
+.chart-tooltip strong { color:var(--text);font-weight:500; }
+.chart-no-data { position:absolute;top:45%;width:100%;text-align:center;color:var(--muted);font-size:.85rem;pointer-events:none; }
+@media(max-width:500px){.custom-range{display:grid;grid-template-columns:minmax(0,1fr);}.custom-range input{width:100%;}.range-buttons button{font-size:.8rem;padding:.5rem .65rem;}.chart-tooltip{left:3.3rem;max-width:calc(100% - 3.5rem);font-size:.7rem;}}

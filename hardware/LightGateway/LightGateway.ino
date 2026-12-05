@@ -10,7 +10,7 @@ constexpr uint8_t kPanPin = 23, kTiltPin = 22;
 constexpr int kPanStopUs = 1500, kTiltStopUs = 1500;
 constexpr int kPanDriveUs = 200, kTiltDriveUs = 200;
 constexpr uint32_t kBurstMs = 100, kRestMs = 400;
-constexpr uint32_t kTiltUpBurstMs = 150, kTiltDownBurstMs = 50;
+constexpr uint32_t kTiltUpBurstMs = 300, kTiltDownBurstMs = 50;
 constexpr uint32_t kTrackingMaxMs = 30000; // End a session if balance is never reached.
 // Display-only time estimate. It never limits or determines motor movement.
 constexpr float kTiltInitialDeg = 90.0f;
@@ -363,7 +363,7 @@ void setup() {
   lastMove = millis();
   lastTiltEstimate = lastMove;
   Serial.printf("LIGHT GATEWAY: PAN G%d, TILT G%d; UART RX16 TX17\n", kPanPin, kTiltPin);
-  Serial.println("CONTINUOUS servo: pan 100 ms, tilt UP 150 ms / DOWN 50 ms drive, at least 400 ms neutral rest. s/c=stop, g=allow fresh AI decisions. AI TRACK=WORK, HOLD=REST. WORK tracks/resumes automatically; 30 s movement timeout.");
+  Serial.println("CONTINUOUS servo: pan 100 ms, tilt UP 300 ms / DOWN 50 ms drive, at least 400 ms neutral rest. s/c=stop, g=allow fresh AI decisions. AI TRACK=WORK, HOLD=REST. WORK tracks/resumes automatically; 30 s movement timeout.");
   Serial.println("PAN_US/TILT_US are pulse commands, NOT measured angles. No measured position or automatic homing.");
   Serial.println("NO_ANGLE_LIMIT: Auto and Manual use no software angle bounds. Tilt estimate is display-only. Pulse timeout, link checks and emergency stop remain active.");
   Serial.println("RAW everywhere: lower=brighter, higher=darker; BALANCED_HOLD when max-min <= 250.");
