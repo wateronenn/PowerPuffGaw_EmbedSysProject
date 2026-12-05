@@ -194,6 +194,7 @@ inline Decision upload(const String& base, const Sample& sample) {
   if (status == 423) return makeDecision(Action::EmergencyStop, sample);
   if (status != 201 || reply["stored"] != true || reply["event_id"] != eventId) {
     Serial.printf("CLOUD_HOLD: upload failed (%d)\n", status);
+    
     return makeDecision(Action::Hold, sample);
   }
   const bool track = reply["mode"] == "WORK" && reply["tracking"]["action"] == "TRACK"
@@ -307,9 +308,13 @@ inline void liveWorker(void*) {
           Serial.printf("LDR_LIVE_FAIL: HTTP %d (%s) backend=%s ip=%s RSSI=%d\n", status,
                         HTTPClient::errorToString(status).c_str(), base.c_str(),
                         WiFi.localIP().toString().c_str(), WiFi.RSSI());
+                        Serial.printf("LDR_LIVE_FAIL: HTTP %d body=%s\n",
+              status, responseBody.c_str());
         } else {
-          Serial.printf("LDR_LIVE_FAIL: HTTP %d (%s)\n", status,
-                        status == 200 ? "invalid JSON acknowledgement" : "backend rejected live data");
+          /*Serial.printf("LDR_LIVE_FAIL: HTTP %d (%s)\n", status,
+                        status == 200 ? "invalid JSON acknowledgement" : "backend rejected live data");*/
+                        Serial.printf("LDR_LIVE_FAIL: HTTP %d body=%s\n",
+              status, responseBody.c_str());
         }
       }
       announced = false;

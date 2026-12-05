@@ -15,6 +15,7 @@ SENSOR_FIELDS = (
     "temperature_c", "panel_voltage_v", "panel_current_ma", "tilt_deg",
     "water_raw", "water_wet_threshold_raw", "water_dry_threshold_raw", "sensor_status", "sensor_age_ms",
 )
+ENVIRONMENT_FIELDS = ("temperature_c", "humidity_pct", "ambient_light_lux", "water_raw", "rain_detected")
 
 INSTRUCTIONS = (
     "Decide operating permission for a solar tracker: TRACK means WORK is allowed; "
@@ -24,8 +25,9 @@ INSTRUCTIONS = (
     "Allow WORK (TRACK) when there is usable light and no unsafe weather condition. "
     "Require REST (HOLD) when light is unusable across all four sensors or supplied "
     "weather readings clearly make operation unsuitable. One dark/shaded sensor "
-    "does not mean the whole panel lacks light. Null readings are unavailable, "
-    "and the backend may explicitly allow LDR-only operation. "
+    "does not mean the whole panel lacks light. Fields listed in unavailable_fields "
+    "use zero as a placeholder. Treat those values and nulls as unavailable. "
+    "If ambient light is zero or unavailable, judge usable light from the LDRs. "
     "Balanced LDR readings are NOT a reason for REST: the gateway stops its motors "
     "when balanced and resumes on new imbalance while WORK remains allowed. "
     "Horizontal and vertical light differences are independent, not conflicting. "
@@ -33,7 +35,7 @@ INSTRUCTIONS = (
     "A single panel-power reading cannot establish efficiency or an improvement. "
     "Give one short reason about operating conditions, not target angles or motor commands."
     "Water raw ADC is a contact-water measurement, not a prediction of future rain. "
-    "rain_detected uses the calibrated wet/dry thresholds. Unavailable/stale sensors have null values. "
+    "rain_detected uses the calibrated wet/dry thresholds. "
     "The analog_input status cannot confirm that the water module is physically connected."
 )
 
@@ -75,6 +77,9 @@ async def decide(
         return hold("Gemini API key is not configured.", "fallback")
 
     sensors = {field: payload.get(field) for field in SENSOR_FIELDS}
+    unavailable_fields = [field for field in ENVIRONMENT_FIELDS if sensors[field] is None]
+    sensors.update(dict.fromkeys(unavailable_fields, 0))
+    sensors["unavailable_fields"] = unavailable_fields
     body = {
         "systemInstruction": {"parts": [{"text": INSTRUCTIONS}]},
         "contents": [{"parts": [{"text": json.dumps(sensors)}]}],
