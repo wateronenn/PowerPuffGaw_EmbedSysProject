@@ -15,13 +15,7 @@ A small solar panel that turns toward the light. A sensor node reads four LDRs a
 
 ## How it works
 
-```
-Sensor node (ESP32)  --UART, CRC-16, ACK-->  Gateway (ESP32)  --HTTPS-->  FastAPI backend  -->  Supabase
-LDR x4, INA219                               BH1750, DHT11, water sensor,       |
-                                             pan/tilt servos                    +--> Gemini (WORK / REST)
-                                                                                +--> Discord reports
-                                                                                +--> Next.js dashboard
-```
+![System architecture](docs/design/architecture.png)
 
 - The node sends LDR readings to the gateway. The gateway holds the servos still when the light is balanced (`SPREAD_HOLD`), too dark (`DARK_HOLD`), the UART link is lost (`LINK_HOLD`) or the network is down (`NETWORK_HOLD`).
 - The gateway uploads about every 5 s and keeps unsent data in flash (store and forward).
