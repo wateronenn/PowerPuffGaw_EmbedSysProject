@@ -17,3 +17,14 @@ export API_URL=http://127.0.0.1:8001 DEVICE_KEY=<test backend DEVICE_API_KEY> TR
 M2 needs `pip install pyserial`. Close the Arduino Serial Monitor first.
 
 Everything else is done by hand with the real boards; see the test plan.
+
+## Unit tests (`unit/`)
+
+| Folder | Covers | Run from the project root |
+|---|---|---|
+| `unit/backend/` | decision rules, LDR and sensor telemetry, chart data, backfill, manual mode | `python3 -m unittest discover -s test/unit/backend -p 'test_*.py'` (needs `pip install -r system/backend/requirements.txt`) |
+| `unit/firmware/` | Gateway firmware logic (tilt estimate, manual control, tracking sessions, Wi-Fi recovery) | `node test/unit/firmware/<file>.cjs` |
+| `unit/dashboard/` | dashboard chart helpers | `node test/unit/dashboard/test_chart_data.mjs` |
+| `unit/tools/` | NTP server, clock sync, TLS proxy | `node test/unit/tools/<file>.mjs` |
+
+The backend tests read `system/backend/.env`. If `DAY_START_HOUR` or `NIGHT_START_HOUR` are set there for night testing, run them with `DAY_START_HOUR=6 NIGHT_START_HOUR=18`.

@@ -144,14 +144,14 @@ Primary references:
 From the project root:
 
 ```powershell
-system/backend/.venv/Scripts/python.exe -m unittest discover -s test -p 'test_*.py'
-node test/test_depth_firmware.cjs
-node test/test_manual_gateway.cjs
-node test/test_tracking_sessions.cjs
-node test/test_sensor_firmware.cjs
-node test/test_wifi_recovery.cjs
-node test/test_chart_data.mjs
-node test/test_tls_proxy.mjs
+system/backend/.venv/Scripts/python.exe -m unittest discover -s test/unit/backend -p 'test_*.py'
+node test/unit/firmware/test_depth_firmware.cjs
+node test/unit/firmware/test_manual_gateway.cjs
+node test/unit/firmware/test_tracking_sessions.cjs
+node test/unit/firmware/test_sensor_firmware.cjs
+node test/unit/firmware/test_wifi_recovery.cjs
+node test/unit/dashboard/test_chart_data.mjs
+node test/unit/tools/test_tls_proxy.mjs
 python tools/check-secrets.py
 ```
 
@@ -183,4 +183,4 @@ Expect TIME_LOCAL_OK/TIME_SYNCED followed by normal live uploads. TIME_WAIT mean
 the notebook clock service or firewall still needs attention.
 
 Packet reference: https://www.rfc-editor.org/rfc/rfc5905.html#section-7.3
-Test: `node test/test_ntp_server.mjs`.
+Test: `node test/unit/tools/test_ntp_server.mjs`.

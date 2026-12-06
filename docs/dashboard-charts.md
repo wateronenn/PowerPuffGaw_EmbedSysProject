@@ -38,5 +38,5 @@ Restart the backend if it was started without auto-reload, then refresh the
 Dashboard. No schema migration or Arduino upload is required for these changes.
 Firmware, pins, servo timing and AI control permissions are unchanged.
 
-Focused tests: `python -m unittest discover -s test -p test_chart_data.py` and
-`node test/test_chart_data.mjs` from the project root.
+Focused tests: `python -m unittest discover -s test/unit/backend -p test_chart_data.py` and
+`node test/unit/dashboard/test_chart_data.mjs` from the project root.

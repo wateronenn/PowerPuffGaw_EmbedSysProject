@@ -5,7 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import {spawn} from "node:child_process";
 import {fileURLToPath} from "node:url";
-const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),"..");
+const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),"../../..");
 const ca=fs.readFileSync(path.join(root,".local-tls/root-ca.crt"));
 const backend=http.createServer((req,res)=>{res.writeHead(req.headers["x-device-key"]==="unit-test-device"?200:401,{"Content-Type":"application/json"});req.pipe(res);});
 await new Promise(resolve=>backend.listen(18800,"127.0.0.1",resolve));

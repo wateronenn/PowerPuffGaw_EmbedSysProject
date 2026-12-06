@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import dgram from "node:dgram";
-import {responsePacket,startNtpServer} from "../tools/ntp-server.mjs";
+import {responsePacket,startNtpServer} from "../../../tools/ntp-server.mjs";
 const request=Buffer.alloc(48);request[0]=0x23;request.writeBigUInt64BE(123456789n,40);
 const now=Date.now(),reply=responsePacket(request,now,now+1);
 assert.equal(reply.length,48);assert.equal(reply[0]&7,4);assert.equal(reply[1],1);

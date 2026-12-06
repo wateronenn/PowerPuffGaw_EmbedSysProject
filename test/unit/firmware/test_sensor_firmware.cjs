@@ -1,5 +1,5 @@
 const fs=require('fs'),path=require('path'),assert=require('assert/strict');
-const root=path.resolve(__dirname,'..');
+const root=path.resolve(__dirname,'../../..');
 function body(source,name){const start=source.indexOf(name+'('),open=source.indexOf('{',start);assert(start>=0);let i=open+1,d=1;for(;d;i++){if(source[i]==='{')d++;if(source[i]==='}')d--;}return source.slice(open+1,i-1);}
 const panelSource=fs.readFileSync(path.join(root,'hardware/LightNode/PanelPower.h'),'utf8');
 let measure=body(panelSource,'measure').replace('Reading value; uint16_t rawBus = 0, rawShunt = 0;', 'const value={valid:false,at:0,millivolts:0,microamps:0}; let rawBus=busValue,rawShunt=shuntValue;')

@@ -1,5 +1,5 @@
 const fs=require('fs'),path=require('path'),assert=require('assert/strict');
-const source=fs.readFileSync(path.resolve(__dirname,'../hardware/LightGateway/CloudLink.h'),'utf8');
+const source=fs.readFileSync(path.resolve(__dirname,'../../../hardware/LightGateway/CloudLink.h'),'utf8');
 function body(name){const start=source.indexOf(name+'('),open=source.indexOf('{',start);assert(start>=0);let d=1,i=open+1;for(;d;i++){if(source[i]==='{')d++;if(source[i]==='}')d--;}return source.slice(open+1,i-1);}
 const due=new Function('now','startedAt','connected',`const kWifiRetryMs=30000,uint32_t=x=>x>>>0;${body('wifiRetryDue')}`);
 assert.equal(due(29999,0,false),false,'do not interrupt normal DHCP before timeout');
