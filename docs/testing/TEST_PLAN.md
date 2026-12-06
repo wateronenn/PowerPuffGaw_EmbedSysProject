@@ -48,7 +48,7 @@ Rows marked "manual" were done by hand on the real boards and observed on the ga
 | M1 Latency (upload) | 30 timed API uploads from the Mac to the local backend | `test/api/measure_latency.py` | Mean 854 ms, min 723, max 1521, p95 1195, SD 154 |
 | M1 Latency (visible) | Same script, time until the value can be read back (`visible_ms`) | same | Mean 1169 ms, p95 1518 |
 | M2 Packet delivery | Count SEQ against ACK over 10 windows of 60 s | `test/serial/packet_delivery.py` | 100% (7,957 frames sent, 0 lost) |
-| M3 Uptime | A gap of more than 15 s in uploads counts as downtime | `test/sql/uptime.sql`, `test/uptime_local.py` | 94.87% excluding planned outages (88.28% including them), 881 uploads in 1.42 h, 8 unplanned outages of 17-98 s (4.4 min), cause unknown |
+| M3 Uptime | A gap of more than 15 s in uploads counts as downtime | `test/sql/uptime.sql`, `test/sql/uptime_local.py` | 94.87% excluding planned outages (88.28% including them), 881 uploads in 1.42 h, 8 unplanned outages of 17-98 s (4.4 min), cause unknown |
 
 Raw data: `results/latency.csv`, `results/packet_delivery.csv`, `results/packet_delivery_trial.csv`, `results/node_serial_raw.log`.
 

@@ -8,9 +8,9 @@ A small solar panel that turns toward the light. A sensor node reads four LDRs a
 
 - [Final report](docs/report/final-report.pdf)
 - [Proposal](docs/proposal/Proposal.pdf)
-- [Dashboard design](docs/design/README.md)
+- [Dashboard design and wiring diagrams](docs/design/README.md)
 - [Test plan and results](docs/testing/TEST_PLAN.md)
-- [Engineering depth (E1, E2, E4, E5, E8)](docs/engineering-depth.md)
+- [Engineering depth (E1, E2, E4, E5, E8)](docs/engineering/engineering-depth.md)
 - Demo video: _add the link here_
 
 ## How it works
@@ -76,7 +76,7 @@ pio run -e LightGateway -t upload
 pio device monitor -b 115200
 ```
 
-Connect one board at a time. Wiring: node TX17 to gateway RX16, node RX16 to gateway TX17, shared ground; LDRs on GPIO 32, 35, 34, 33; pan servo GPIO 23, tilt servo GPIO 22; DHT11 data on G19; water sensor on G34. The gateway uses HTTPS by default; set it up with `tools/setup-local-tls.py` (see [engineering-depth.md](docs/engineering-depth.md)). More detail is in [hardware/README.md](hardware/README.md) and the wiring diagrams in [docs/design](docs/design).
+Connect one board at a time. Wiring: node TX17 to gateway RX16, node RX16 to gateway TX17, shared ground; LDRs on GPIO 32, 35, 34, 33; pan servo GPIO 23, tilt servo GPIO 22; DHT11 data on G19; water sensor on G34. The gateway uses HTTPS by default; set it up with `tools/setup-local-tls.py` (see [engineering-depth.md](docs/engineering/engineering-depth.md)). More detail is in [hardware/README.md](hardware/README.md) and the wiring diagrams in [docs/design](docs/design).
 
 `TrackerSecrets.h`, `system/backend/.env` and `.local-tls/` are in `.gitignore`. Before every commit run `python tools/check-secrets.py`.
 

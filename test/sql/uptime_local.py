@@ -2,7 +2,7 @@
 """M3 uptime, computed locally from the uploads stored in Supabase.
 Reads SUPABASE_URL / SUPABASE_SECRET_KEY from system/backend/.env (never printed).
 
-  python3 test/uptime_local.py --device SolarCell_01 --start "2026-12-06 02:50" --end "2026-12-06 04:15"
+  python3 test/sql/uptime_local.py --device SolarCell_01 --start "2026-12-06 02:50" --end "2026-12-06 04:15"
 Times are Thailand time (+07:00). A gap longer than --max-gap seconds counts as downtime.
 Optional: --planned "03:26-03:31" ... (HH:MM-HH:MM, same day as --start) to separate deliberate outages.
 """
