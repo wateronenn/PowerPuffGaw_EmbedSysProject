@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import {rangeFor,limitRange,zoomRange,liveChartPoint,mergeChartSamples,bangkokDay,localInput,parseLocalInput} from "../system/dashboard/app/chart-data.js";
+import {rangeFor,limitRange,zoomRange,liveChartPoint,mergeChartSamples,bangkokDay,localInput,parseLocalInput} from "../../../system/dashboard/app/chart-data.js";
 assert.deepEqual(rangeFor({follow:true,duration:60000},120000),{start:60000,end:120000});
 assert.equal(limitRange(0,1).end-limitRange(0,1).start,10000);
 assert.equal(zoomRange({start:0,end:60000},.5).end-zoomRange({start:0,end:60000},.5).start,30000);

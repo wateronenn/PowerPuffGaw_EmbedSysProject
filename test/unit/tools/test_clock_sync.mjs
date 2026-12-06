@@ -2,8 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import {fileURLToPath} from "node:url";
 import assert from "node:assert/strict";
-import {responsePacket} from "../tools/ntp-server.mjs";
-const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),"..");
+import {responsePacket} from "../../../tools/ntp-server.mjs";
+const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),"../../..");
 const source=fs.readFileSync(path.join(root,"hardware/LightGateway/ClockSync.h"),"utf8");
 const start=source.indexOf("inline bool decode("),open=source.indexOf("{",start);let end=open+1,depth=1;
 for(;depth;end++){if(source[end]==="{")depth++;if(source[end]==="}")depth--;}

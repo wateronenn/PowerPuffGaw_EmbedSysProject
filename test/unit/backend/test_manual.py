@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock,patch
 from uuid import uuid4
 import tempfile
 from datetime import datetime,timezone
-PROJECT_ROOT=Path(__file__).resolve().parents[1]
+PROJECT_ROOT=Path(__file__).resolve().parents[3]
 sys.path.insert(0,str(PROJECT_ROOT/'system/backend'))
 import main
 from fastapi import HTTPException,Response

@@ -1,8 +1,8 @@
 const fs=require('fs'),path=require('path'),assert=require('assert/strict');
-const root=path.resolve(__dirname,'..');
+const root=path.resolve(__dirname,'../../..');
 const source=fs.readFileSync(path.join(root,'hardware/LightGateway/LightGateway.ino'),'utf8');
 function body(name){const start=source.indexOf('void '+name+'(');assert(start>=0);const open=source.indexOf('{',start);let d=1,i=open+1;for(;d;i++){if(source[i]==='{')d++;if(source[i]==='}')d--;}return source.slice(open+1,i-1);}
-function js(name){return body(name).replace(/const uint32_t /g,'const ').replace(/const char\* /g,'let ').replace(/const bool /g,'const ').replace(/const int /g,'const ').replace(/(\d+\.\d+)f\b/g,'$1').replace(/\bnullptr\b/g,'null').replace(/cloud::/g,'cloud.').replace(/cloud\.Action::/g,'cloud.Action.').replace('cloud.Decision decision;','const decision = nextDecision();').replace('!cloud.next(decision)','!decision').replace('strlcpy(lastDecisionId, decision.id, sizeof(lastDecisionId));','lastDecisionId = decision.id;');}
+function js(name){return body(name).replace(/\(float\)/g,'').replace(/const uint32_t /g,'const ').replace(/const char\* /g,'let ').replace(/const bool /g,'const ').replace(/const int /g,'const ').replace(/(\d+\.\d+)f\b/g,'$1').replace(/\bnullptr\b/g,'null').replace(/cloud::/g,'cloud.').replace(/cloud\.Action::/g,'cloud.Action.').replace('cloud.Decision decision;','const decision = nextDecision();').replace('!cloud.next(decision)','!decision').replace('strlcpy(lastDecisionId, decision.id, sizeof(lastDecisionId));','lastDecisionId = decision.id;');}
 const run=new Function('assert',`
 let now=1000,automatic=true,pwmFailed=false,servosReady=true,driving=false,newSample=true,haveSample=true,approved=false,trackingStarted=false,trackingTimedOut=false,emergencyLatched=false;
 let lastMove=0,lastReceived=1000,lastTiltEstimate=1000,trackingStartedAt=0,lastDecisionId='',estimatedTiltDeg=90,pan=1500,tilt=1500;

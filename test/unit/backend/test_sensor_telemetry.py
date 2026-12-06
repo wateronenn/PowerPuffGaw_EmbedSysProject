@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "system/backend"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "system/backend"))
 import httpx
 from pydantic import ValidationError
 import main

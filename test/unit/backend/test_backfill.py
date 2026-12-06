@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from datetime import datetime, timezone, timedelta
 from uuid import uuid4
-sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"system/backend"))
+sys.path.insert(0,str(Path(__file__).resolve().parents[3]/"system/backend"))
 import main
 from fastapi import HTTPException
 from pydantic import ValidationError

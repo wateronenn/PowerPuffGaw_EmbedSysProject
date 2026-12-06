@@ -1,5 +1,5 @@
 const fs=require('fs'),path=require('path'),assert=require('assert/strict');
-const root=path.resolve(__dirname,'..'),source=fs.readFileSync(path.join(root,'hardware/LightGateway/LightGateway.ino'),'utf8');
+const root=path.resolve(__dirname,'../../..'),source=fs.readFileSync(path.join(root,'hardware/LightGateway/LightGateway.ino'),'utf8');
 function body(name){const start=source.indexOf('void '+name+'('),open=source.indexOf('{',source.indexOf('void '+name+'(',source.indexOf('void '+name+'(')+1)>=0?source.lastIndexOf('void '+name+'('):start);let i=open+1,d=1;for(;d;i++){if(source[i]==='{')d++;if(source[i]==='}')d--;}return source.slice(open+1,i-1);}
 const isr=body('stopInputIsr');assert(isr.includes('vTaskNotifyGiveFromISR'));assert(!/Serial|writeMicroseconds|delay\(/.test(isr));
 assert(source.includes('kStopPin = 27'));assert(source.includes('INPUT_PULLUP'));assert(source.includes('FALLING'));

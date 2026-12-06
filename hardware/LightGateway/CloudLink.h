@@ -27,6 +27,11 @@ constexpr char kTrackerRootCa[] = "";
 #define TRACKER_ALLOW_INSECURE_HTTP 0
 #endif
 
+// Diagnostic: 1 = do not start the 75 ms live-LDR TLS task (frees heap). Set 0 to restore.
+#ifndef TRACKER_DISABLE_LIVE
+#define TRACKER_DISABLE_LIVE 1
+#endif
+
 namespace cloud {
 
 constexpr uint32_t kUploadMs = 5000, kPollMs = 1000, kMaxSampleAgeMs = 800;
@@ -72,6 +77,9 @@ static QueueHandle_t samples = nullptr;
 static QueueHandle_t decisions = nullptr;
 static QueueHandle_t liveSamples = nullptr;
 static QueueHandle_t controlUpdates = nullptr;
+// Latest good /control reply from the always-connected manual-control task.
+static volatile bool controlSeenStopped = false;
+static volatile uint32_t controlSeenAt = 0;
 
 inline void publish(Action action, const Sample& sample = {}, const char* id = "") {
   Decision decision{action, millis(), sample, {}};
@@ -123,12 +131,24 @@ inline int request(const String& url, String* body, JsonDocument& reply, uint16_
 enum class Control : uint8_t { Unknown, Running, Stopped };
 
 inline Control readControl(const String& base) {
+  static uint8_t failures = 0;
+  const uint32_t seen = controlSeenAt;
+  if (seen && millis() - seen < 1000) {  // reuse the keep-alive worker's fresh answer: no new TLS handshake
+    failures = 0;
+    return controlSeenStopped ? Control::Stopped : Control::Running;
+  }
   JsonDocument reply;
   const int status = request(base + "/solarMoving/control", nullptr, reply);
   if (status != 200 || !reply["stopped"].is<bool>()) {
     Serial.printf("CLOUD_HOLD: cannot verify control state (%d)\n", status);
+    if (++failures >= 30) {
+      Serial.println("HEAP_RECOVERY: control unreachable 30 times; restarting (outbox stays in flash)");
+      delay(200);
+      ESP.restart();
+    }
     return Control::Unknown;
   }
+  failures = 0;
   return reply["stopped"].as<bool>() ? Control::Stopped : Control::Running;
 }
 
@@ -444,6 +464,8 @@ inline void controlWorker(void*) {
         else if (strcmp(direction, "LEFT") == 0) state.direction = ManualDirection::Left;
         else if (strcmp(direction, "RIGHT") == 0) state.direction = ManualDirection::Right;
       }
+      controlSeenStopped = state.stopped;
+      controlSeenAt = millis();
       xQueueOverwrite(controlUpdates, &state);
     } else {
       if (millis() - lastError >= 5000) {
@@ -590,7 +612,17 @@ inline void worker(void*) {
         publish(action, sample, decision.id);
       }
     }
-    if (WiFi.status() == WL_CONNECTED && control == Control::Running) replayArchive(base);
+    static uint32_t lastHeapLog = 0;
+    if (now - lastHeapLog >= 5000) {
+      lastHeapLog = now;
+      Serial.printf("HEAP free=%u maxblock=%u min=%u\n",
+                    (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap(), (unsigned)ESP.getMinFreeHeap());
+    }
+    static uint32_t lastReplay = 0;
+    if (WiFi.status() == WL_CONNECTED && control == Control::Running && now - lastReplay >= 1000) {
+      lastReplay = now;
+      replayArchive(base);
+    }
     vTaskDelay(pdMS_TO_TICKS(100));
   }
   publish(Action::EmergencyStop);
@@ -624,9 +656,11 @@ inline void begin() {
     Serial.println("CLOUD_HOLD: failed to start network task.");
     return;
   }
+#if !TRACKER_DISABLE_LIVE
   if (xTaskCreatePinnedToCore(liveWorker, "ldr-live", 6144, nullptr, 1, nullptr, 0) != pdPASS) {
     Serial.println("LDR_LIVE_FAIL: failed to start live task.");
   }
+#endif
   if (xTaskCreatePinnedToCore(controlWorker, "manual-control", 6144, nullptr, 1, nullptr, 0) != pdPASS) {
     Serial.println("MANUAL_LINK_FAIL: failed to start control task.");
   }

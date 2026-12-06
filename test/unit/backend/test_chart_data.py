@@ -3,7 +3,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from datetime import datetime, timezone, timedelta
 from unittest.mock import AsyncMock
-sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"system/backend"))
+sys.path.insert(0,str(Path(__file__).resolve().parents[3]/"system/backend"))
 import main
 from chart_data import chart_sample, select_chart_points
 from fastapi import HTTPException, Response

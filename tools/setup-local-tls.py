@@ -17,7 +17,7 @@ if not (folder/"root-ca.crt").exists():
     run("req","-x509","-new","-sha256","-days","365","-key",folder/"root-ca.key","-subj","/CN=PowerPuffGaw Local Root CA","-addext","basicConstraints=critical,CA:TRUE","-addext","keyUsage=critical,keyCertSign,cRLSign","-out",folder/"root-ca.crt")
 run("genpkey","-algorithm","RSA","-pkeyopt","rsa_keygen_bits:2048","-out",folder/"server.key")
 run("req","-new","-key",folder/"server.key","-subj","/CN=PowerPuffGaw Gateway API","-out",folder/"server.csr")
-(folder/"server.ext").write_text("basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:"+host+",IP:127.0.0.1,DNS:localhost\n",encoding="ascii")
+(folder/"server.ext").write_text("basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:"+host+",DNS:"+host+",IP:127.0.0.1,DNS:localhost\n",encoding="ascii")
 run("x509","-req","-in",folder/"server.csr","-CA",folder/"root-ca.crt","-CAkey",folder/"root-ca.key","-CAcreateserial","-days","90","-sha256","-extfile",folder/"server.ext","-out",folder/"server.crt")
 settings=root/"hardware/LightGateway/TrackerSecrets.h"
 if settings.exists():
