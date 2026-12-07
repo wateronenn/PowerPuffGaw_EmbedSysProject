@@ -297,17 +297,45 @@ async def require_running(state):
         raise HTTPException(423, {"stopped": True, "stopped_at": stamp})
 
 
+async def send_discord(state, content):
+    response = await state.http.post(
+        f"https://discord.com/api/v10/channels/{state.discord_channel}/messages",
+        headers={
+            "Authorization": f"Bot {state.discord_token}",
+            "User-Agent": "SolarTracker/1.0",
+        },
+        json={"content": content, "allowed_mentions": {"parse": []}},
+    )
+    response.raise_for_status()
+    return response
+
+
 async def report_if_due(state):
-    previous = await state.store.report_state(state.tracker_id)
     now = utc_now()
+    row = await state.store.latest(state.tracker_id)
+    status = describe(row, now, state.settings)
+
+    if status["mode"] is None:
+        # Unknown status (offline or stale data): alert once per outage, no periodic reports.
+        if not state.offline_alerted and not await stopped_at(state):
+            await send_discord(
+                state,
+                f"------------------\n"
+                f"⚠️ Solar Tracker — {state.tracker_id}: status unknown, sensor node offline.\n"
+                f"Reason: {status['reason']}\n"
+                f"Time: {now.astimezone(THAILAND):%Y-%m-%d %H:%M:%S} ICT",
+            )
+            state.offline_alerted = True
+        return
+    state.offline_alerted = False
+
+    previous = await state.store.report_state(state.tracker_id)
     if previous:
         last_sent = datetime.fromisoformat(previous["last_sent_at"].replace("Z", "+00:00"))
         if (now - last_sent).total_seconds() < state.report_interval:
             return
 
-    row = await state.store.latest(state.tracker_id)
-    status = describe(row, now, state.settings)
-    mode = status["mode"] or "UNKNOWN"
+    mode = status["mode"]
     connection = "Online" if status["online"] else "Offline / awaiting data"
     reading = status["reading"]
     content = (
@@ -328,15 +356,7 @@ async def report_if_due(state):
 
     if await stopped_at(state):
         return
-    response = await state.http.post(
-        f"https://discord.com/api/v10/channels/{state.discord_channel}/messages",
-        headers={
-            "Authorization": f"Bot {state.discord_token}",
-            "User-Agent": "SolarTracker/1.0",
-        },
-        json={"content": content, "allowed_mentions": {"parse": []}},
-    )
-    response.raise_for_status()
+    response = await send_discord(state, content)
     sent_at = utc_now()
     # Retain a successful delivery locally even if saving its timestamp temporarily fails.
     state.pending_report = (sent_at, response.json()["id"])
@@ -393,6 +413,8 @@ async def lifespan(app):
     state.control_lock = asyncio.Lock()
     state.control_checked_at = float("-inf")
     state.reporter_task = None
+    # Start as alerted so a restart during an outage does not send a stale alert.
+    state.offline_alerted = True
     state.tracker_id = os.getenv("TRACKER_ID", "tracker-01")
     state.manual_enabled = load_manual_mode(state.manual_state_path, state.tracker_id)
     state.gemini_api_key = os.getenv("GEMENI_API_KEY", "").strip()
@@ -632,6 +654,7 @@ async def emergency_stop(request: Request, x_operator_key: str = Header(default=
         raise HTTPException(503, "Emergency stop key is not configured on the backend.")
     if not secrets.compare_digest(x_operator_key.encode(), state.operator_key.encode()):
         raise HTTPException(401, "Invalid emergency stop key.")
+    was_stopped = bool(state.stopped_at)
     try:
         await state.store.latch_stop(state.tracker_id)
         stamp = await stopped_at(state)
@@ -640,6 +663,17 @@ async def emergency_stop(request: Request, x_operator_key: str = Header(default=
     if not stamp:
         raise HTTPException(503, "Could not confirm the emergency stop.")
     logger.warning("🛑 Emergency stop latched for %s", state.tracker_id)
+    if not was_stopped and state.discord_token:
+        try:
+            await send_discord(
+                state,
+                f"------------------\n"
+                f"🛑 Solar Tracker — {state.tracker_id}: EMERGENCY STOP latched from the dashboard.\n"
+                f"Motors are disabled until the stop is cleared.\n"
+                f"Time: {utc_now().astimezone(THAILAND):%Y-%m-%d %H:%M:%S} ICT",
+            )
+        except httpx.HTTPError:
+            logger.warning("Emergency stop alert could not be sent to Discord.")
     return {"stopped": True, "stopped_at": stamp}
 
 
