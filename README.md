@@ -11,7 +11,7 @@ A small solar panel that turns toward the light. A sensor node reads four LDRs a
 - [Dashboard design and wiring diagrams](docs/design/README.md)
 - [Test plan and results](docs/testing/TEST_PLAN.md)
 - [Engineering depth (E1, E2, E4, E5, E8)](docs/engineering/engineering-depth.md)
-- Demo video: [_add the link here_](https://youtu.be/4Il_ki-Wxmk)
+- Demo video: [_video link here_](https://youtu.be/4Il_ki-Wxmk)
 
 ## How it works
 
